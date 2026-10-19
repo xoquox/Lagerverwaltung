@@ -18,7 +18,7 @@ Lizenz: [MIT](/home/chrisi/Lagerverwaltung/LICENSE)
 - Inventur mit Snapshot, CSV-Export und Uebernahme
 - lokale Bundle-Dateien fuer neue Arbeitsplaetze
 
-## Aktueller Versandstand
+## Paketdienst Support
 
 Produktive Carrier-Integrationen:
 
