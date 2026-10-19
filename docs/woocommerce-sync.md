@@ -1,7 +1,7 @@
 # WooCommerce-Datenbank-Sync
 
 Der Worker liegt unter `woocommerce-sync/`. Lager-MC spricht weiterhin nur
-mit seiner PostgreSQL-Datenbank. Der Worker verbindet PostgreSQL mit drei eigenen
+mit seiner PostgreSQL-Datenbank. Der Worker verbindet PostgreSQL mit vier eigenen
 Tabellen in der WooCommerce-MySQL/MariaDB-Datenbank. Das mitgelieferte
 WordPress-Plugin liest und schreibt WooCommerce-Objekte ueber deren CRUD-Schicht.
 Es bietet keinen HTTP-Endpunkt und stellt keine Verbindung zu Lager-MC her.
@@ -11,7 +11,7 @@ Der Worker verwendet weder REST noch direkte Schreibzugriffe auf WooCommerce-Ker
 flowchart LR
     MC[Lager-MC] <--> PG[(Lager PostgreSQL)]
     PG <--> SYNC[woocommerce-sync]
-    SYNC <--> QUEUE[(Woo-Datenbank: drei Brueckentabellen)]
+    SYNC <--> QUEUE[(Woo-Datenbank: Brueckentabellen)]
     QUEUE <--> BRIDGE[WordPress-Bruecke / WooCommerce CRUD]
     BRIDGE <--> CORE[(WooCommerce-Daten)]
 ```
@@ -26,11 +26,13 @@ werden durch dieselben WooCommerce-Objekte bedient.
 
 1. Lager-MC fuer `woocommerce` mit einer eigenen, leeren PostgreSQL-Datenbank
    installieren. Keine bestehende Shopify-Datenbank umetikettieren.
-2. Den Ordner `woocommerce-sync/wordpress/lager-mc-db-bridge/` nach
+2. Die Datenbankbruecke 0.3.0 aus `woocommerce-sync/wordpress/lager-mc-db-bridge/` nach
    `wp-content/plugins/` kopieren und das Plugin in WordPress aktivieren.
    PHP >= 8.1 ist erforderlich. Die Bruecke meldet die Faehigkeiten der
    installierten WooCommerce-Version. Native Fulfillments benoetigen
    WooCommerce >= 10.7 und die aktivierte Fulfillment-Funktion.
+   Nach einer Aktualisierung das Plugin einmal deaktivieren und aktivieren,
+   damit die zusaetzliche Katalogtabelle angelegt wird.
 3. Im Worker-Verzeichnis `.env.example` nach `.env` kopieren und PostgreSQL-
    sowie Woo-Datenbankzugang eintragen. Die Komplettinstallation bereitet
    die PostgreSQL-Werte bereits vor und behaelt vorhandene `.env`-Dateien bei.
@@ -43,6 +45,7 @@ werden durch dieselben WooCommerce-Objekte bedient.
    GRANT SELECT, UPDATE ON wordpress.wp_lager_mc_info TO 'lager_sync'@'SYNC_HOST';
    GRANT SELECT, UPDATE ON wordpress.wp_lager_mc_events TO 'lager_sync'@'SYNC_HOST';
    GRANT SELECT, INSERT ON wordpress.wp_lager_mc_commands TO 'lager_sync'@'SYNC_HOST';
+   GRANT SELECT ON wordpress.wp_lager_mc_known_products TO 'lager_sync'@'SYNC_HOST';
    ```
 
    Benutzer/Passwort werden separat durch den Datenbankadministrator angelegt.
@@ -84,6 +87,27 @@ aktualisiert. Beide Datenbanken werden dauerhaft ueber Store-/Client-UUIDs
 aneinander gebunden; eine andere Kombination wird abgelehnt. Nach dem Kopieren
 eines Shops fuer Staging diese Bindungen nur mit angehaltenen Workern und
 gezielt neu initialisieren; eine Datenbankkopie uebernimmt auch die UUIDs.
+
+## Bestandsspiegel beim Shopwechsel
+
+`WOO_SYNC_MODE=stock-mirror` uebernimmt verkaufbare Bestaende aus einer
+separaten Shopify-Lagerdatenbank. `--env` waehlt die Konfiguration einer
+Instanz; `promote` schliesst die Spiegelung vor der Bestandsfuehrung in Woo ab.
+Einrichtung, Zuordnung und Umschaltung:
+[Bestandsspiegel fuer den Shopwechsel](woocommerce-bestandsspiegel.md).
+
+## Im Shop entfernte Produkte
+
+Loeschereignisse einschliesslich Papierkorb werden als lokale Artikel mit
+offener Entscheidung uebernommen. Der taegliche Vollabgleich ergaenzt verpasste
+Loeschereignisse anhand des vollstaendigen Katalogs in `known_products`.
+Entwuerfe und archivierte Produkte bleiben Shopprodukte. Varianten eines
+geloeschten oder in den Papierkorb verschobenen Elternprodukts werden ebenfalls
+als entfernt erkannt.
+
+Die Pruefung erfolgt unter `Ansicht → Im Shop geloeschte Produkte`.
+Mengen, Lagerplaetze und Produktdaten bleiben bis zur Entscheidung erhalten.
+Details zur Mehrfachauswahl: [Bedienungsanleitung](bedienungsanleitung.md#im-shop-geloeschte-produkte).
 
 ## Funktionen und Shopunterschiede
 

@@ -3,6 +3,7 @@
 import logging
 from .warehouse import Warehouse
 from .bridge import Bridge
+from .mirror import Mirror, read_source
 from shipping.shop import assert_shop_system
 
 LOG = logging.getLogger("woocommerce-sync")
@@ -25,10 +26,16 @@ def cycle(config, pg, mysql):
     )
     with pg.cursor() as cur:
         assert_shop_system(cur, "woocommerce")
+    mirror = Mirror(warehouse)
+    mirror.check_mode(config.mode)
     info = bridge.info()
     bridge.bind(warehouse.bind(info["store_id"]))
     caps = info["capabilities"]
-    if config.mode == "read-write" and not caps.get("writes_enabled"):
+    if config.mode == "stock-mirror" and not caps.get("stock_mirror"):
+        raise RuntimeError(
+            "Spiegelbetrieb benoetigt die aktualisierte WordPress-Datenbankbruecke >= 0.2.0."
+        )
+    if config.mode in {"read-write", "stock-mirror"} and not caps.get("writes_enabled"):
         raise RuntimeError(
             "Schreiben ist in WordPress nicht freigegeben (LAGER_MC_ALLOW_WRITES)."
         )
@@ -45,6 +52,8 @@ def cycle(config, pg, mysql):
     events = bridge.events(config.batch)
     if events:
         bridge.acknowledge(warehouse.import_events(events))
+    if caps.get('catalogue_snapshot') and not bridge.backlog():
+        warehouse.reconcile_products(bridge.product_ids())
     # Even in read-only mode acknowledge previously executed outbox commands.
     for command in warehouse.commands():
         result = bridge.result(command["command_id"])
@@ -56,8 +65,13 @@ def cycle(config, pg, mysql):
             )
     # Drain the existing backlog before calculating outbound stock quantities.
     pushed = False
-    if config.mode == "read-write" and not bridge.backlog():
-        warehouse.enqueue_changes(caps)
+    report = None
+    if config.mode in {"read-write", "stock-mirror"} and not bridge.backlog():
+        if config.mode == "stock-mirror":
+            report = mirror.enqueue(config, read_source(config))
+            LOG.info("Bestandsspiegel: %s", report)
+        else:
+            warehouse.enqueue_changes(caps)
         for command in warehouse.commands():
             # Reinsert a missing remote inbox row with the same idempotency key
             # after a remote restore; INSERT IGNORE leaves existing rows intact.
@@ -65,11 +79,21 @@ def cycle(config, pg, mysql):
             warehouse.submitted(command["command_id"])
             pushed = True
     warehouse.heartbeat(
-        "read-only" if config.mode == "read-only" else "running",
+        (
+            ("mirror-blocked" if report and report["issues"] else "stock-mirror")
+            if config.mode == "stock-mirror"
+            else ("read-only" if config.mode == "read-only" else "running")
+        ),
+        error=(
+            ("Bestandsspiegel: " + str(report["issues"]))
+            if report and report["issues"]
+            else None
+        ),
         pull=bool(events),
         push=pushed,
     )
     LOG.info("Datenbankabgleich: %d Ereignisse, Modus %s", len(events), config.mode)
+    return report
 
 
 def connect_pg(config):

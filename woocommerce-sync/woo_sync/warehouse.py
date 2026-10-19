@@ -12,6 +12,7 @@ from .protocol import (
     wc_id,
 )
 from shipping.shop import assert_shop_system
+from shipping.removed_products import ignored_variant_ids, mark_removed, reconcile_snapshot
 
 LOCATION_ID = "wc:location:main"
 
@@ -47,9 +48,18 @@ def migrate(cur):
     cur.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_woo_variant_unique ON items(shop_variant_id) WHERE shop_variant_id LIKE 'wc:variant:%'"
     )
+    from .mirror import migrate as migrate_mirror
+
+    migrate_mirror(cur)
 
 
 class Warehouse:
+    def reconcile_products(self, ids):
+        with self.con.cursor() as cur:
+            assert_shop_system(cur, 'woocommerce')
+            reconcile_snapshot(cur, 'woocommerce', [wc_id('variant', value) for value in ids])
+        self.con.commit()
+
     def __init__(self, connection):
         self.con = connection
 
@@ -119,6 +129,8 @@ class Warehouse:
 
     def _product(self, cur, p):
         variant = wc_id("variant", p["id"])
+        if variant in ignored_variant_ids(cur, 'woocommerce'):
+            return
         cur.execute("SELECT sku FROM items WHERE shop_variant_id=%s", (variant,))
         old = cur.fetchone()
         sku = old["sku"] if old else variant
@@ -307,10 +319,7 @@ class Warehouse:
 
     def _delete(self, cur, kind, entity_id):
         if kind == "product":
-            cur.execute(
-                "UPDATE items SET shop_product_status='ARCHIVED' WHERE shop_variant_id=%s AND NOT shop_product_dirty",
-                (wc_id("variant", entity_id),),
-            )
+            mark_removed(cur, 'woocommerce', wc_id("variant", entity_id))
         elif kind == "customer":
             cur.execute(
                 "DELETE FROM shop_customers WHERE customer_id=%s",
@@ -451,7 +460,7 @@ class Warehouse:
                 """SELECT ili.*,i.shop_variant_id,e.payload remote FROM item_location_inventory ili
                 JOIN items i ON i.sku=ili.sku LEFT JOIN woocommerce_sync_entities e
                 ON e.kind='product' AND i.shop_variant_id='wc:variant:' || e.entity_id::text
-                WHERE ili.dirty AND ili.location_id=%s""",
+                WHERE ili.dirty AND ili.location_id=%s AND i.shop_variant_id IS NOT NULL""",
                 (LOCATION_ID,),
             )
             for row in cur.fetchall():
@@ -538,9 +547,11 @@ class Warehouse:
             return
         cur.execute(
             """INSERT INTO woocommerce_sync_commands(command_id,kind,entity_id,revision,payload)
-            VALUES(%s,%s,%s,%s,%s::jsonb) ON CONFLICT DO NOTHING""",
+            VALUES(%s,%s,%s,%s,%s::jsonb) ON CONFLICT DO NOTHING RETURNING command_id""",
             (key, kind, entity_id, revision, json_text(payload)),
         )
+        inserted = cur.fetchone()
+        return inserted["command_id"] if inserted else None
 
     def submitted(self, key):
         with self.con.cursor() as cur:

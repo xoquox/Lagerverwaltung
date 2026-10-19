@@ -15,6 +15,7 @@ COMMON = {
     "print_settings": "",
     "keybindings": "",
     "sync_status": "",
+    "removed_products": "",
     "help": "",
     "usage": "",
     "about": "",
@@ -96,6 +97,7 @@ MENUS = (
         (
             "show_items",
             "show_orders",
+            "removed_products",
             None,
             "sort",
             "filter_local",

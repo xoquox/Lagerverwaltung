@@ -65,6 +65,7 @@ class WooEndToEndTests(unittest.TestCase):
                 cur.execute(
                     "GRANT SELECT,INSERT ON lager_woo_test.test_lager_mc_commands TO 'lager_test'@'localhost'"
                 )
+                cur.execute("GRANT SELECT ON lager_woo_test.test_lager_mc_known_products TO 'lager_test'@'localhost'")
             mysql = pymysql.connect(
                 unix_socket="/tmp/lager-woo-mysql/test.sock",
                 user="lager_test",

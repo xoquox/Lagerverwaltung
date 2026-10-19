@@ -7,6 +7,7 @@ $_SERVER['REQUEST_URI']='/';
 require $root.'/wp-load.php';
 add_filter('pre_wp_mail',static fn()=>true);
 if (!class_exists('LagerMC\\Bridge')) { throw new Exception('Bridge not activated'); }
+LagerMC\Bridge::install();
 $command = $argv[2] ?? 'tick';
 if ($command === 'seed') {
     // Test both HPOS and legacy through the same Woo CRUD exporter.
@@ -38,6 +39,79 @@ if ($command === 'seed') {
     // Finish initial scan without any HTTP requests.
     for($i=0;$i<20 && !get_option('lager_mc_ready');$i++) { LagerMC\Bridge::tick(); }
     echo json_encode(['capabilities'=>LagerMC\Bridge::capabilities(),'fixture'=>$ids],JSON_THROW_ON_ERROR)."\n";
+} elseif ($command==='removed') {
+    global $wpdb;
+    update_option('lager_mc_catalogue_complete',false,false);
+    update_option('lager_mc_scan',['phase'=>'product','last'=>0,'page'=>1],false);
+    for($i=0;$i<100 && !get_option('lager_mc_catalogue_complete');$i++) { LagerMC\Bridge::tick(); }
+    if (!get_option('lager_mc_catalogue_complete')) { throw new Exception('Fixture catalogue scan incomplete'); }
+    $table=$wpdb->prefix.'lager_mc_known_products';
+    $events=$wpdb->prefix.'lager_mc_events';
+    $create=static function(): WC_Product_Simple {
+        $p=new WC_Product_Simple();$p->set_name('Removal fixture');$p->set_status('publish');
+        $p->set_sku('REMOVED-'.wp_generate_uuid4());$p->set_manage_stock(true);
+        $p->set_stock_quantity(8);$p->set_regular_price('12.50');$p->save();
+        LagerMC\Bridge::flush();return $p;
+    };
+    $known=static fn(int $id): bool=>(bool)$wpdb->get_var($wpdb->prepare("SELECT entity_id FROM $table WHERE entity_id=%d",$id));
+    $deleted=static fn(int $id): bool=>(int)$wpdb->get_var($wpdb->prepare("SELECT deleted FROM $events WHERE kind='product' AND entity_id=%d ORDER BY seq DESC LIMIT 1",$id))===1;
+    $p=$create();$id=$p->get_id();
+    if (!$known($id)) { throw new Exception('Product missing from catalogue'); }
+    $p->set_status('draft');$p->save();LagerMC\Bridge::flush();
+    if (!$known($id) || $deleted($id)) { throw new Exception('Draft treated as deleted'); }
+    wp_trash_post($id);LagerMC\Bridge::flush();
+    if ($known($id) || !$deleted($id)) { throw new Exception('Trash not exported'); }
+    $p->delete(true);LagerMC\Bridge::flush();
+    $missing=$create();$missing_id=$missing->get_id();
+    // Simulate a missed delete hook by removing this disposable fixture post directly.
+    $wpdb->delete($wpdb->posts,['ID'=>$missing_id]);clean_post_cache($missing_id);
+    $previous=get_option('lager_mc_scan');
+    update_option('lager_mc_scan',['phase'=>'product_missing','last'=>0,'page'=>1],false);
+    LagerMC\Bridge::tick();
+    if ($known($missing_id) || !$deleted($missing_id)) { throw new Exception('Full scan missed deleted product'); }
+    update_option('lager_mc_scan',$previous,false);
+    $parent=new WC_Product_Variable();$parent->set_name('Removal parent');$parent->set_status('publish');$parent->save();
+    $child=new WC_Product_Variation();$child->set_parent_id($parent->get_id());
+    $child->set_manage_stock(true);$child->set_stock_quantity(2);$child->set_regular_price('2.00');$child->save();
+    LagerMC\Bridge::flush();$child_id=$child->get_id();
+    if (!$known($child_id)) { throw new Exception('Variation missing from catalogue'); }
+    wp_trash_post($parent->get_id());LagerMC\Bridge::flush();
+    if ($known($child_id) || !$deleted($child_id)) { throw new Exception('Parent trash missed child'); }
+    echo json_encode(['draft_preserved'=>true,'trash_exported'=>true,'missed_hook_reconciled'=>true,'variation_parent_trash'=>true]);
+} elseif ($command==='mirror') {
+    global $wpdb;
+    $p=new WC_Product_Simple();
+    $p->set_name('Mirror fixture');$p->set_status('publish');
+    $p->set_sku('MIRROR-'.wp_generate_uuid4());$p->set_manage_stock(true);
+    $p->set_stock_quantity(1);$p->set_regular_price('12.50');$p->save();
+    $table=$wpdb->prefix.'lager_mc_commands';
+    $send=static function(array $fields) use ($wpdb,$table,$p): array {
+        $key=hash('sha256',wp_generate_uuid4());
+        $payload=array_merge(['product_id'=>$p->get_id(),'mirror'=>true,'expires_at'=>time()+60,'expected_stock'=>1,'stock'=>7],$fields);
+        if ($wpdb->insert($table,['command_id'=>$key,'kind'=>'inventory','payload'=>wp_json_encode($payload),'created_at'=>gmdate('Y-m-d H:i:s')])===false) {
+            throw new Exception($wpdb->last_error);
+        }
+        LagerMC\Bridge::tick();
+        return $wpdb->get_row($wpdb->prepare("SELECT * FROM $table WHERE command_id=%s",$key),ARRAY_A);
+    };
+    $result=$send([]);
+    if ($result['status']!=='done' || LagerMC\Bridge::product($p->get_id())['stock']!==7) {
+        throw new Exception('Mirror inventory failed: '.json_encode($result));
+    }
+    $expired=$send(['expected_stock'=>7,'stock'=>99,'expires_at'=>time()-1]);
+    if ($expired['status']!=='failed' || !str_contains($expired['error'],'expired')) { throw new Exception('Expired mirror job accepted'); }
+    $conflict=$send(['stock'=>99]);
+    if ($conflict['status']!=='failed' || !str_contains($conflict['error'],'conflict')) { throw new Exception('Mirror CAS conflict accepted'); }
+    $o=wc_create_order();$o->add_product(wc_get_product($p->get_id()),1);
+    $o->set_status('pending');$o->calculate_totals();$o->save();
+    wc_reserve_stock_for_order($o);
+    if (LagerMC\Bridge::product($p->get_id())['held']!==1) { throw new Exception('Fixture reservation missing'); }
+    $held=$send(['expected_stock'=>7,'stock'=>99]);
+    wc_release_stock_for_order($o);
+    $o->set_status('cancelled');$o->save();
+    if ($held['status']!=='failed' || !str_contains($held['error'],'held stock')) { throw new Exception('Reserved Woo stock overwritten'); }
+    if (LagerMC\Bridge::product($p->get_id())['stock']!==7) { throw new Exception('Rejected mirror job modified stock'); }
+    echo json_encode(['mirror_write'=>true,'expiry_guard'=>true,'stock_conflict_guard'=>true,'reservation_guard'=>true]);
 } elseif ($command==='tick') {
     LagerMC\Bridge::tick();
     $error=get_option('lager_mc_error');

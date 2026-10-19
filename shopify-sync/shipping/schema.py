@@ -5,6 +5,7 @@ from shipping.shop import normalize_shop_system
 
 
 REQUIRED_TABLE_COLUMNS = {
+    "shop_removed_products": {"shop_system", "variant_id", "sku", "name", "display_sku", "detected_at", "decision", "decided_at"},
     "shop_configuration": {"id", "shop_system"},
     "shipping_labels": {
         "id", "carrier", "order_id", "order_name", "shipment_reference", "track_id",
@@ -610,6 +611,16 @@ def apply_app_schema(cur, shop_system="shopify"):
         ON item_location_inventory(location_id)
         """
     )
+    cur.execute("""CREATE TABLE IF NOT EXISTS shop_removed_products (
+        shop_system text NOT NULL CHECK (shop_system IN ('shopify','woocommerce')),
+        variant_id text NOT NULL,
+        sku text REFERENCES items(sku) ON UPDATE CASCADE ON DELETE SET NULL,
+        name text NOT NULL, display_sku text,
+        detected_at timestamptz NOT NULL DEFAULT NOW(),
+        decision text NOT NULL DEFAULT 'pending' CHECK (decision IN ('pending','local','deleted')),
+        decided_at timestamptz,
+        PRIMARY KEY(shop_system,variant_id))""")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_removed_pending_sku ON shop_removed_products(sku) WHERE decision='pending'")
 
 
 def collect_schema_issues(cur):

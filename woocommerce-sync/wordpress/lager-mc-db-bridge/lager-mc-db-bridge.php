@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Lager-MC Database Bridge
  * Description: Database inbox/outbox for Lager-MC. No REST endpoint or external connection.
- * Version: 0.1.0
+ * Version: 0.3.0
  * Requires PHP: 8.1
  * Requires Plugins: woocommerce
  */
@@ -29,6 +29,7 @@ final class Bridge {
         $events = self::table('events');
         $commands = self::table('commands');
         $info = self::table('info');
+        $known = self::table('known_products');
         dbDelta("CREATE TABLE $events (
             seq bigint unsigned NOT NULL AUTO_INCREMENT,
             kind varchar(16) NOT NULL,
@@ -60,7 +61,16 @@ final class Bridge {
             payload longtext NOT NULL,
             updated_at datetime NOT NULL,
             PRIMARY KEY (id)
+        ) ENGINE=InnoDB $collate;
+        CREATE TABLE $known (
+            entity_id bigint unsigned NOT NULL,
+            PRIMARY KEY (entity_id)
         ) ENGINE=InnoDB $collate;");
+        if ((int)get_option('lager_mc_catalogue_version',0) < 1) {
+            update_option('lager_mc_catalogue_complete',false,false);
+            update_option('lager_mc_scan',['phase'=>'product','last'=>0,'page'=>1],false);
+            update_option('lager_mc_catalogue_version',1,false);
+        }
         self::check($wpdb->query($wpdb->prepare("INSERT IGNORE INTO $info (id,protocol_version,store_id,payload,updated_at) VALUES(1,1,%s,'{}',UTC_TIMESTAMP())", wp_generate_uuid4())));
         if (!get_option('lager_mc_scan')) {
             update_option('lager_mc_scan', ['phase'=>'product', 'last'=>0, 'page'=>1], false);
@@ -89,6 +99,8 @@ final class Bridge {
     public static function capabilities(): array {
         return ['ready'=>(bool)get_option('lager_mc_ready', false),
             'currency'=>get_woocommerce_currency(), 'woocommerce_version'=>WC_VERSION,
+            'stock_mirror'=>true,
+            'catalogue_snapshot'=>(bool)get_option('lager_mc_catalogue_complete',false),
             'native_fulfillments'=>self::native(), 'cogs'=>self::cogs(),
             'writes_enabled'=>defined('LAGER_MC_ALLOW_WRITES') && LAGER_MC_ALLOW_WRITES === true,
             'locations'=>1, 'product_creation'=>false, 'categories'=>false,
@@ -139,8 +151,13 @@ final class Bridge {
         self::order_changed((int)$fulfillment->get_entity_id());
     }
     public static function post_deleted($id): void {
+        global $wpdb;
         $type = get_post_type($id);
         if (in_array($type, ['product','product_variation'], true)) { self::queue('product', $id, true); }
+        if ($type === 'product') {
+            $children = $wpdb->get_col($wpdb->prepare("SELECT ID FROM {$wpdb->posts} WHERE post_parent=%d AND post_type='product_variation'",$id));
+            foreach ($children as $child) { self::queue('product',$child,true); }
+        }
         if ($type === 'shop_order') { self::queue('order', $id, true); }
     }
     public static function order_deleted($id): void { self::queue('order', $id, true); }
@@ -178,12 +195,24 @@ final class Bridge {
         self::check($wpdb->insert(self::table('events'), ['kind'=>$kind,'entity_id'=>$id,
             'payload'=>$deleted ? null : wp_json_encode($payload, JSON_THROW_ON_ERROR),
             'deleted'=>$deleted ? 1 : 0,'created_at'=>gmdate('Y-m-d H:i:s')]));
-        return (int)$wpdb->insert_id;
+        $seq = (int)$wpdb->insert_id;
+        if ($kind === 'product') {
+            if ($deleted) {
+                self::check($wpdb->delete(self::table('known_products'),['entity_id'=>$id]));
+            } else {
+                self::check($wpdb->query($wpdb->prepare('INSERT IGNORE INTO '.self::table('known_products').' (entity_id) VALUES(%d)',$id)));
+            }
+        }
+        return $seq;
     }
 
     public static function product(int $id): ?array {
         $p = wc_get_product($id);
         if (!$p || $p->is_type('variable') || $p->get_status() === 'trash') { return null; }
+        if ($p->is_type('variation')) {
+            $parent=wc_get_product($p->get_parent_id());
+            if (!$parent || $parent->get_status()==='trash') { return null; }
+        }
         $stock = $p->get_stock_quantity('edit');
         $supported = $p->is_type(['simple','variation']) && $p->get_manage_stock('edit') === true
             && $p->get_stock_managed_by_id() === $id && !$p->backorders_allowed()
@@ -289,19 +318,27 @@ final class Bridge {
         $kind = $scan['phase'];
         if ($kind === 'product') {
             $ids = $wpdb->get_col($wpdb->prepare("SELECT ID FROM {$wpdb->posts} WHERE ID>%d AND post_type IN ('product','product_variation') ORDER BY ID LIMIT 100", $scan['last']));
+        } elseif ($kind === 'product_missing') {
+            $ids = $wpdb->get_col('SELECT k.entity_id FROM '.self::table('known_products')." k LEFT JOIN {$wpdb->posts} p ON p.ID=k.entity_id WHERE p.ID IS NULL OR p.post_status='trash' OR p.post_type NOT IN ('product','product_variation') ORDER BY k.entity_id LIMIT 100");
         } elseif ($kind === 'order') {
             $ids = wc_get_orders(['type'=>'shop_order','limit'=>100,'page'=>$scan['page'],'orderby'=>'ID','order'=>'ASC','return'=>'ids','status'=>array_keys(wc_get_order_statuses())]);
         } else {
             $ids = get_users(['role'=>'customer','number'=>100,'offset'=>($scan['page']-1)*100,'orderby'=>'ID','order'=>'ASC','fields'=>'ID']);
         }
         if ($wpdb->last_error || !is_array($ids)) { throw new \RuntimeException('Initial export query failed: '.$wpdb->last_error); }
-        foreach ($ids as $id) { self::export($kind,(int)$id); }
+        self::check($wpdb->query('START TRANSACTION'));
+        try {
+            foreach ($ids as $id) { self::export($kind === 'product_missing' ? 'product' : $kind,(int)$id,$kind === 'product_missing'); }
+            self::check($wpdb->query('COMMIT'));
+        } catch (\Throwable $e) { $wpdb->query('ROLLBACK'); throw $e; }
         if ($ids) { $scan['last'] = (int)end($ids); $scan['page']++; }
         if (count($ids) < 100) {
             $scan = match($kind) {
-                'product'=>['phase'=>'order','last'=>0,'page'=>1],
+                'product'=>['phase'=>'product_missing','last'=>0,'page'=>1],
+                'product_missing'=>['phase'=>'order','last'=>0,'page'=>1],
                 'order'=>['phase'=>'customer','last'=>0,'page'=>1], default=>null
             };
+            if ($kind === 'product_missing') { update_option('lager_mc_catalogue_complete',true,false); }
         }
         update_option('lager_mc_scan',$scan,false);
         if ($scan === null) {
@@ -391,9 +428,15 @@ final class Bridge {
     }
 
     private static function inventory(array $p): array {
+        if (!empty($p['mirror']) && (!isset($p['expires_at']) || self::integer($p['expires_at']) <= time())) {
+            throw new \RuntimeException('Stock mirror snapshot expired; wait for a fresh source sync');
+        }
         $id = self::integer($p['product_id'],1);
         $product = self::locked_product($id);
         $snapshot = self::product($id);
+        if (!empty($p['mirror']) && $snapshot['held'] !== 0) {
+            throw new \RuntimeException('Stock mirror blocked: WooCommerce has held stock');
+        }
         if (!$snapshot['inventory_supported']) { throw new \RuntimeException('Unsupported inventory: '.$snapshot['inventory_error']); }
         if ($snapshot['stock'] !== self::integer($p['expected_stock'])) { throw new \RuntimeException('Stock conflict: WooCommerce stock changed; review warehouse quantity'); }
         wc_update_product_stock($product,self::integer($p['stock']),'set');
@@ -510,5 +553,6 @@ foreach (['woocommerce_new_order','woocommerce_update_order','woocommerce_order_
 foreach (['woocommerce_created_customer','woocommerce_update_customer','profile_update'] as $hook) { add_action($hook,[Bridge::class,'customer_changed']); }
 foreach (['woocommerce_fulfillment_after_create','woocommerce_fulfillment_after_update','woocommerce_fulfillment_after_delete'] as $hook) { add_action($hook,[Bridge::class,'fulfillment_changed']); }
 add_action('before_delete_post',[Bridge::class,'post_deleted']);
+add_action('trashed_post',[Bridge::class,'post_deleted']);
 add_action('woocommerce_delete_order',[Bridge::class,'order_deleted']);
 add_action('deleted_user',[Bridge::class,'customer_deleted']);

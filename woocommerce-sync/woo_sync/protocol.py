@@ -2,7 +2,17 @@
 
 import hashlib
 import json
+import datetime
+import uuid
 from decimal import Decimal, InvalidOperation
+
+
+def _json_default(value):
+    if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+        return value.isoformat()
+    if isinstance(value, (Decimal, uuid.UUID)):
+        return str(value)
+    raise TypeError(f"Nicht unterstuetzter JSON-Datentyp: {type(value).__name__}")
 
 
 def json_text(value):
@@ -11,9 +21,7 @@ def json_text(value):
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
-        default=lambda value: (
-            value.isoformat() if hasattr(value, "isoformat") else str(value)
-        ),
+        default=_json_default,
     )
 
 

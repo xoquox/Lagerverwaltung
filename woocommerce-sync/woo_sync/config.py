@@ -12,6 +12,9 @@ class Config:
     interval: int = 30
     batch: int = 200
     bridge_max_age: int = 300
+    stock_source: dict | None = None
+    source_location: str = ""
+    source_max_age: int = 300
 
     @classmethod
     def from_env(cls, env=None, *, require_mysql=True):
@@ -22,8 +25,10 @@ class Config:
                 "WOO_TABLE_PREFIX darf nur Buchstaben, Ziffern und Unterstriche enthalten."
             )
         mode = env.get("WOO_SYNC_MODE", "read-only")
-        if mode not in {"read-only", "read-write"}:
-            raise ValueError("WOO_SYNC_MODE: read-only oder read-write erforderlich.")
+        if mode not in {"read-only", "read-write", "stock-mirror"}:
+            raise ValueError(
+                "WOO_SYNC_MODE: read-only, read-write oder stock-mirror erforderlich."
+            )
         interval, batch = int(env.get("SYNC_INTERVAL", 30)), int(
             env.get("SYNC_BATCH_SIZE", 200)
         )
@@ -69,4 +74,45 @@ class Config:
                 ssl_verify_cert=True,
                 ssl_verify_identity=True,
             )
-        return cls(pg, mysql, prefix, mode, interval, batch, bridge_max_age)
+        source = None
+        location = env.get("STOCK_SOURCE_LOCATION_ID", "").strip()
+        max_age = int(env.get("STOCK_SOURCE_MAX_AGE", 300))
+        if mode == "stock-mirror":
+            required = [
+                key
+                for key in (
+                    "STOCK_SOURCE_DB_HOST",
+                    "STOCK_SOURCE_DB_NAME",
+                    "STOCK_SOURCE_DB_USER",
+                    "STOCK_SOURCE_LOCATION_ID",
+                )
+                if not env.get(key)
+            ]
+            if required or max_age < 60:
+                raise ValueError(
+                    "Spiegelbetrieb: Quellenzugang und Standort erforderlich; STOCK_SOURCE_MAX_AGE >= 60. Fehlend: "
+                    + ", ".join(required)
+                )
+            source = dict(
+                host=env["STOCK_SOURCE_DB_HOST"],
+                port=int(env.get("STOCK_SOURCE_DB_PORT", 5432)),
+                dbname=env["STOCK_SOURCE_DB_NAME"],
+                user=env["STOCK_SOURCE_DB_USER"],
+                password=env.get("STOCK_SOURCE_DB_PASS", ""),
+                connect_timeout=10,
+                options="-c default_transaction_read_only=on -c statement_timeout=15000",
+            )
+            if env.get("STOCK_SOURCE_DB_SSLMODE"):
+                source["sslmode"] = env["STOCK_SOURCE_DB_SSLMODE"]
+        return cls(
+            pg,
+            mysql,
+            prefix,
+            mode,
+            interval,
+            batch,
+            bridge_max_age,
+            source,
+            location,
+            max_age,
+        )

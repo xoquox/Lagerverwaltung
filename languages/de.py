@@ -1,6 +1,19 @@
 # German UI strings and country names.
 
 TRANSLATIONS = {
+ 'menu_action_removed_products': 'Im Shop geloeschte Produkte',
+ 'removed_title': 'Im Shop geloeschte Produkte',
+ 'removed_summary': '{count} Artikel | {selected} markiert | lokal bis zur Entscheidung',
+ 'removed_columns': '    SKU                Name                         Menge Shop        Entfernt am',
+ 'removed_empty': 'Keine entfernten Shopprodukte zur Pruefung vorhanden.',
+ 'removed_footer': 'Space Mark.  A Alle  F2 Laden  F4 Info  F5 Loeschen  F6 Lokal  F9 Zurueck',
+ 'removed_confirm_deleted': '{count} Artikel samt Bestand/Lagerplatz dauerhaft loeschen?',
+ 'removed_confirm_local': '{count} markierte Artikel dauerhaft lokal behalten?',
+ 'removed_done': '{count} Artikel verarbeitet.',
+ 'removed_blocked': 'Nicht verarbeitet: gebundene Mengen, offene Auftraege, aktive Inventur oder erneute Shopverknuepfung. Betroffene SKUs:',
+ 'removed_small_terminal': 'Fuer diese Ansicht sind mindestens 50 Spalten und 10 Zeilen erforderlich.',
+ 'removed_item_notice': 'Im Shop geloescht; lokal behalten, Entscheidung noch offen (Ansicht → Im Shop geloeschte Produkte).',
+ 'stock_mirror_label': 'Bestandsspiegel',
  'field_mouse_enabled': 'Maussteuerung',
  'mouse_on': 'Ein',
  'mouse_off': 'Aus',

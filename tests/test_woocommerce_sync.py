@@ -54,6 +54,18 @@ def order(seq=2, qty=2, fulfilled=0, **fields):
 
 
 class WooProtocolTests(unittest.TestCase):
+    def test_json_rejects_mock_objects_without_unbounded_allocation(self):
+        from woo_sync.protocol import json_text
+        import datetime
+        from decimal import Decimal
+
+        with self.assertRaises(TypeError):
+            json_text({"stock_mirror": Mock()})
+        self.assertEqual(
+            json_text({"at": datetime.date(2026, 10, 15), "price": Decimal("1.50")}),
+            '{"at":"2026-10-15","price":"1.50"}',
+        )
+
     def test_quantities_reject_fractional_negative_nan_and_boolean(self):
         for value in ["1.5", -1, "NaN", True, None, 2147483648]:
             with self.subTest(value=value), self.assertRaises(ValueError):
@@ -143,6 +155,7 @@ class WooWorkerTests(unittest.TestCase):
         with (
             patch("woo_sync.worker.Warehouse", return_value=self.w),
             patch("woo_sync.worker.Bridge", return_value=self.b),
+            patch("woo_sync.worker.Mirror"),
             patch("woo_sync.worker.assert_shop_system"),
         ):
             cycle(cfg, pg, Mock())
@@ -247,6 +260,7 @@ class WooCliTests(unittest.TestCase):
             patch.object(self.cli, "acquire_lock") as lock,
             patch("shipping.shop.assert_shop_system"),
             patch("woo_sync.bridge.Bridge") as bridge,
+            patch("woo_sync.mirror.Mirror") as mirror,
             patch("builtins.print"),
         ):
             pg.cursor.return_value.__enter__ = Mock(return_value=Mock())
@@ -255,6 +269,7 @@ class WooCliTests(unittest.TestCase):
                 "store_id": "test",
                 "capabilities": {},
             }
+            mirror.return_value.state.return_value = {"enabled": False, "report": {}}
             self.assertEqual(self.cli.main(["doctor"]), 0)
         lock.assert_not_called()
         bridge.return_value.bind.assert_not_called()

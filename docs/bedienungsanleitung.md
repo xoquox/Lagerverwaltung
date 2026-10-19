@@ -133,6 +133,25 @@ Wichtige Aktionen:
 - `Shift+F10` Pickliste
 - `F11` Lieferschein
 
+## Im Shop geloeschte Produkte
+
+`Ansicht → Im Shop geloeschte Produkte` zeigt entfernte Shopify- und WooCommerce-Artikel mit offener Entscheidung. In der Artikelliste kennzeichnet `X` diese Artikel; sie sind auch im Filter fuer lokale Artikel enthalten. Die Artikelinformationen nennen den offenen Pruefstatus. Bestaende, Lagerplaetze, Preise und weitere Produktdaten bleiben erhalten. Aenderungen werden lokal gespeichert.
+
+- `Leertaste` markiert den ausgewaehlten Artikel; ein weiterer Druck hebt die Markierung auf.
+- `A` markiert alle angezeigten Artikel oder hebt alle Markierungen auf.
+- `F2` laedt die Liste neu, `F4` zeigt Artikelinformationen.
+- `F5` loescht die markierten Artikel nach Bestaetigung dauerhaft aus dem Lager, einschliesslich ihrer Bestaende und Lagerplaetze.
+- `F6` behaelt die markierten Artikel dauerhaft als lokale Produkte und entfernt sie aus dieser Pruefliste.
+- `F9` oder `Esc` schliesst die Ansicht. Mausklicks auf die Markierungsfelder und Doppelklicks auf Zeilen markieren ebenfalls Artikel.
+
+Bestellpositionen und Versandhistorie bleiben bei einer Bereinigung erhalten. Gebundene Mengen, offene Bestellungen und aktive Inventuren sperren die dauerhafte Loeschung der betroffenen Artikel; andere markierte Artikel werden verarbeitet. Die Rueckmeldung nennt die gesperrten SKUs. Lokales Behalten ist auch bei offenen Bindungen moeglich.
+
+Die Loescherkennung trennt die alte Shopverknuepfung. Nachfolgende Sync-Ereignisse zur entfernten Shopvariante ueberschreiben die lokalen Artikel und die getroffene Entscheidung nicht. Eine wiederhergestellte Variante mit derselben Shop-ID wird ebenfalls durch diese Entscheidung ausgeschlossen. Ein neuer Shopartikel hat eine eigene Shop-ID. Im Bestandsspiegel werden entfernte Quellartikel ausgespart; fehlende Zielzuordnungen bleiben sichtbar.
+
+Shopify erkennt fehlende Varianten nach einem vollstaendigen erfolgreichen Katalogabruf; ein abgebrochener Abruf uebernimmt keine Loeschungen. WooCommerce verarbeitet Loeschereignisse und prueft den Katalog zusaetzlich beim taeglichen Vollabgleich. Entwuerfe und archivierte Produkte gelten weiterhin als vorhandene Shopprodukte.
+
+Nach Aktualisierung ist die Datenbankmigration erforderlich: `python scripts/run_db_migrations.py`. Standalone-Shopify-Sync: `python shopify-sync/run_db_migrations.py`. Beim Woo-Sync kann `python woocommerce-sync/woocommerce_sync.py migrate` verwendet werden. Die WordPress-Bruecke 0.3.0 wird nach der Aktualisierung einmal deaktiviert und aktiviert; der Sync-Benutzer erhaelt SELECT auf `<prefix>lager_mc_known_products`.
+
 ## Versand
 
 ### Carrier-Auswahl
@@ -286,7 +305,7 @@ Das Farbschema wird im Tab `Allgemein` mit `Enter` oder `F6` gewaehlt. Die Auswa
 | Subtile (DOS) | Helle Arbeitsflaeche mit dunkler Schrift und blauen Akzenten |
 | Monokai | Dunkle Arbeitsflaeche, helle Schrift, gruene Auswahl und cyanfarbene Kopfleiste |
 
-Produktnummer und Name verwenden dieselbe Textfarbe. Die Synchronisationskennzeichen unterscheiden Erfolg, ausstehende Aenderungen, Fehler und lokale Artikel durch themeabhaengige Farben. Die Kennzeichen `S`, `D` und `L` bleiben erhalten. Tastenkuerzel sind in der Fusszeile separat hervorgehoben. Eigene Theme-Dateien mit den bisherigen sechs Farbwerten bleiben verwendbar.
+Produktnummer und Name verwenden dieselbe Textfarbe. Die Synchronisationskennzeichen unterscheiden Erfolg, ausstehende Aenderungen, Fehler und lokale Artikel durch themeabhaengige Farben. Die Kennzeichen sind `S` (synchronisiert), `D` (Aenderung/Fehler), `L` (lokal) und `X` (im Shop geloescht, Entscheidung offen). Tastenkuerzel sind in der Fusszeile separat hervorgehoben. Eigene Theme-Dateien mit den bisherigen sechs Farbwerten bleiben verwendbar.
 
 Tab-Struktur:
 

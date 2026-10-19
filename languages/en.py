@@ -1,6 +1,19 @@
 # English UI strings and country names.
 
 TRANSLATIONS = {
+ 'menu_action_removed_products': 'Products deleted in shop',
+ 'removed_title': 'Products deleted in shop',
+ 'removed_summary': '{count} items | {selected} marked | local until reviewed',
+ 'removed_columns': '    SKU                Name                         Qty   Shop        Removed on',
+ 'removed_empty': 'No removed shop products awaiting review.',
+ 'removed_footer': 'Space Mark  A All  F2 Reload  F4 Info  F5 Delete  F6 Keep local  F9 Back',
+ 'removed_confirm_deleted': 'Delete {count} items, stock and storage locations forever?',
+ 'removed_confirm_local': 'Keep {count} marked items permanently as local products?',
+ 'removed_done': '{count} items processed.',
+ 'removed_blocked': 'Not processed: committed stock, open orders, active stocktake or a new shop link. Affected SKUs:',
+ 'removed_small_terminal': 'This view requires at least 50 columns and 10 rows.',
+ 'removed_item_notice': 'Deleted in shop; kept locally, awaiting review (View → Products deleted in shop).',
+ 'stock_mirror_label': 'Stock mirror',
  'field_mouse_enabled': 'Mouse control',
  'mouse_on': 'On',
  'mouse_off': 'Off',

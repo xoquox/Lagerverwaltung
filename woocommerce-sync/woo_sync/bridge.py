@@ -7,6 +7,11 @@ from .protocol import json_text
 
 
 class Bridge:
+    def product_ids(self):
+        with self.con.cursor() as cur:
+            cur.execute(f"SELECT entity_id FROM {self.table('known_products')}")
+            return [row['entity_id'] for row in cur.fetchall()]
+
     def __init__(self, connection, prefix, max_age=300):
         if not re.fullmatch(r"[A-Za-z0-9_]+", prefix):
             raise ValueError("Ungueltiger WordPress-Tabellenpraefix.")

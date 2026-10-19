@@ -133,6 +133,24 @@ Important actions:
 - `Shift+F10` pick list
 - `F11` delivery note
 
+## Products deleted in the shop
+
+`View → Products deleted in shop` lists removed Shopify and WooCommerce items awaiting review. The item list marks them with `X`; they are also included in the local-item filter. Stock, storage locations, prices and product data remain available for local use.
+
+- `Space` toggles the selected item; `A` selects or clears all displayed items.
+- `F2` reloads, `F4` shows item details.
+- `F5` permanently deletes marked warehouse items, stock and storage locations after confirmation.
+- `F6` keeps marked items permanently as local products and removes them from the review list.
+- `F9` or `Esc` closes the view. Clicking a checkbox or double-clicking a row also toggles selection.
+
+Order lines and shipping history are retained. Committed stock, open orders and active stocktakes prevent permanent deletion of affected items; other selected items are processed. The result lists blocked SKUs. Keeping items local is available even with open reservations.
+
+Removal detaches the original shop link. Subsequent events for that shop variant preserve local data and the review decision, including a restored variant with the same shop ID. New shop products have separate shop IDs. The stock mirror excludes removed source items and reports missing target mappings.
+
+Shopify checks missing variants after a complete successful catalog fetch. An interrupted fetch applies no removals. WooCommerce processes removal events and reconciles the daily catalog scan. Draft and archived products remain linked shop products.
+
+After updating, run the database migration: `python scripts/run_db_migrations.py`; standalone Shopify: `python shopify-sync/run_db_migrations.py`; Woo worker: `python woocommerce-sync/woocommerce_sync.py migrate`. After updating WordPress Bridge 0.3.0, deactivate and activate it once and grant the sync user SELECT on `<prefix>lager_mc_known_products`.
+
 ## Shipping
 
 ### Carrier selection

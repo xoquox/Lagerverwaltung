@@ -20,7 +20,13 @@ def main(argv=None):
         description="Lager-MC / WooCommerce: ausschliesslich Datenbanktransport"
     )
     parser.add_argument(
-        "command", choices=["run", "once", "migrate", "doctor", "version"]
+        "command", choices=["run", "once", "migrate", "doctor", "promote", "version"]
+    )
+    parser.add_argument(
+        "--env",
+        type=Path,
+        default=ROOT / ".env",
+        help="Konfiguration dieser Sync-Instanz",
     )
     args = parser.parse_args(argv)
     if args.command == "version":
@@ -28,11 +34,13 @@ def main(argv=None):
         return 0
     from dotenv import load_dotenv
 
-    load_dotenv(ROOT / ".env", override=False, interpolate=False)
+    load_dotenv(args.env, override=False, interpolate=False)
     try:
         config = Config.from_env(require_mysql=args.command != "migrate")
     except ValueError as exc:
         parser.error(str(exc))
+    if args.command == "promote" and config.mode != "stock-mirror":
+        parser.error("promote benoetigt die bisherige stock-mirror-Konfiguration.")
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
@@ -65,6 +73,8 @@ def main(argv=None):
             if args.command == "doctor":
                 from woo_sync.bridge import Bridge
                 from woo_sync.protocol import json_text
+                from woo_sync.mirror import Mirror
+                from woo_sync.warehouse import Warehouse
 
                 info = Bridge(mysql, config.prefix, config.bridge_max_age).info()
                 print(
@@ -73,11 +83,25 @@ def main(argv=None):
                             "store_id": info["store_id"],
                             "mode": config.mode,
                             "capabilities": info["capabilities"],
+                            "stock_mirror": Mirror(Warehouse(pg)).state(),
                         }
                     )
                 )
                 return 0
-            cycle(config, pg, mysql)
+            report = cycle(config, pg, mysql)
+            if args.command == "promote":
+                from woo_sync.mirror import Mirror
+                from woo_sync.warehouse import Warehouse
+
+                if report is None:
+                    raise RuntimeError(
+                        "Abgleich noch nicht vollstaendig; Umschaltung angehalten."
+                    )
+                Mirror(Warehouse(pg)).promote(config.source_max_age)
+                print(
+                    "Bestandsspiegel beendet. WOO_SYNC_MODE=read-write setzen und Woo-Sync starten."
+                )
+                return 0
             if args.command == "once":
                 return 0
             # Keep the session lock for the lifetime of this connection.

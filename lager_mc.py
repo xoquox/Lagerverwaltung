@@ -78,6 +78,7 @@ from ui_orders import (
 from ui_settings import TextInputState, collect_editable_field_names, resolve_active_field
 import ui_menu as menu_model
 import ui_mouse as mouse_model
+from shipping.removed_products import pending_products, resolve_products
 
 locale.setlocale(locale.LC_ALL, "")
 
@@ -1137,7 +1138,10 @@ def format_shop_sync_status_label(row=None, now=None):
     if not parts and last_seen:
         parts.append(_format_runtime_time_short(last_seen))
     label = f"{prefix} {' '.join(parts) if parts else '-'}"
-    if (data.get("status") or "").strip().lower() == "error":
+    status = (data.get("status") or "").strip().lower()
+    if status in {"stock-mirror", "mirror-blocked"}:
+        label += " " + t("stock_mirror_label")
+    if status in {"error", "mirror-blocked"}:
         label += " ERR"
     return label
 
@@ -1248,6 +1252,7 @@ def get_items(filter_text=None, filter_no_location=False, filter_local=False, so
         items.shop_product_sync_action,
         items.shop_product_sync_error,
         items.sync_status,
+        (SELECT detected_at FROM shop_removed_products r WHERE r.sku=items.sku AND r.decision='pending' LIMIT 1) AS shop_removed_at,
         COALESCE(items.external_fulfillment, FALSE) AS external_fulfillment,
         ili.location_id AS shop_location_id
     FROM items
@@ -1314,6 +1319,7 @@ def _load_items_snapshot(active_location_id=None):
             items.shop_product_sync_action,
             items.shop_product_sync_error,
             items.sync_status,
+            (SELECT detected_at FROM shop_removed_products r WHERE r.sku=items.sku AND r.decision='pending' LIMIT 1) AS shop_removed_at,
             COALESCE(items.external_fulfillment, FALSE) AS external_fulfillment,
             ili.location_id AS shop_location_id
         FROM items
@@ -4345,7 +4351,9 @@ def validate_regal_or_error(stdscr, raw_value):
 def format_row(row):
     status = row["sync_status"]
 
-    if status == "local":
+    if row.get('shop_removed_at'):
+        status = "X"
+    elif status == "local":
         status = "L"
     elif row["dirty"] or row.get("shop_product_dirty") or status in {"shop_pending", "shop_error"}:
         status = "D"
@@ -4415,6 +4423,8 @@ def clean_shop_description(value):
 
 def build_item_info_lines(item):
     lines = []
+    if item.get('shop_removed_at') or item.get('detected_at'):
+        lines.append(t('removed_item_notice'))
     lines.append(t("item_info_sku", value=_display_sku_value(item)))
     lines.append(t("item_info_name", value=item.get("name") or "-"))
     lines.append(t("item_info_barcode", value=item.get("barcode") or "-"))
@@ -4758,7 +4768,8 @@ def draw_items_panel(win, items, selected, top_index, active):
         else:
             _safe_addstr(win, y, 1, line[: max(0, w - 2)].ljust(max(0, w - 2)))
             status_x = 1 + sum(width + 1 for _, width in COLS[:-1])
-            role = ("error" if row.get("sync_status") == "shop_error" else
+            role = ("warning" if row.get('shop_removed_at') else
+                    "error" if row.get("sync_status") == "shop_error" else
                     "warning" if row.get("dirty") or row.get("shop_product_dirty") or row.get("sync_status") == "shop_pending" else
                     "border" if row.get("sync_status") == "local" else "success")
             if status_x < w - 1:
@@ -5086,6 +5097,8 @@ def _common_menu_action(stdscr, action, context):
         menu_info_dialog(stdscr, t('menu_action_usage'), lines)
     elif action == 'about':
         menu_info_dialog(stdscr, t('menu_action_about'), [t('app_title'), f'Version {APP_VERSION}', f"{t('menu_shop_system')}: {shop_system(SETTINGS)}"])
+    elif action == 'removed_products':
+        removed_products_dialog(stdscr)
     elif action == 'sync_status':
         state = get_service_runtime_state(force=True) or {}
         fields = ('status', 'version', 'last_seen_at', 'last_pull_at', 'last_push_at', 'last_error')
@@ -5667,7 +5680,7 @@ def confirm_box(stdscr, title, message, default_yes=True):
         if key in ('\n', '\r', 10, 13, curses.KEY_ENTER):
             return bool(default_yes)
 
-        if key in ("n", "N", 27):
+        if key in ("n", "N", 27, "\x1b", curses.KEY_F9):
             return False
 
 
@@ -8070,6 +8083,141 @@ def print_label_multiple(stdscr, item):
             PRINT_LOGGER.exception("Unerwarteter Fehler beim Mehrfachdruck fuer SKU=%s", item["sku"])
             message_box(stdscr, t("print_error_title"), t("print_error_with_log", error=str(exc)[:24], log=PRINT_LOG_PATH.name)[:56])
             return
+
+def get_removed_products():
+    con = db()
+    try:
+        with con.cursor() as cur:
+            return pending_products(cur)
+    finally:
+        con.close()
+
+
+def resolve_removed_products(keys, decision):
+    con = db()
+    try:
+        with con.cursor() as cur:
+            result = resolve_products(cur, keys, decision)
+        con.commit()
+        return result
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+
+
+def _removed_product_key(row):
+    return row["removed_source"], row["variant_id"]
+
+
+@modal_dialog
+def removed_products_dialog(stdscr):
+    rows = get_removed_products()
+    marked = set()
+    selected = top = 0
+    while True:
+        height, width = stdscr.getmaxyx()
+        if height < 10 or width < 50:
+            message_box(stdscr, t("removed_title"), t("removed_small_terminal"))
+            return
+        win = _new_dialog_window(height - 2, width - 2, 1, 1)
+        win.keypad(True)
+        visible = height - 9
+        selected = max(0, min(selected, len(rows) - 1))
+        top = max(0, min(top, selected))
+        if selected >= top + visible:
+            top = selected - visible + 1
+        win.erase()
+        draw_window_border(win)
+        _safe_addstr(win, 0, 2, t("removed_title"), ui_attr("heading", bold=True))
+        _safe_addstr(
+            win,
+            1,
+            2,
+            t("removed_summary", count=len(rows), selected=len(marked))[: width - 6],
+        )
+        _safe_addstr(
+            win, 2, 2, t("removed_columns")[: width - 6], ui_attr("heading", bold=True)
+        )
+        if not rows:
+            _safe_addstr(win, 4, 2, t("removed_empty")[: width - 6])
+        for index, row in enumerate(rows[top : top + visible], start=top):
+            flag = "[x]" if _removed_product_key(row) in marked else "[ ]"
+            provider = (
+                "Shopify" if row["removed_source"] == "shopify" else "WooCommerce"
+            )
+            line = f"{flag} {_fit(_display_sku_value(row), 18)} {_fit(row['name'], max(8,width-63))} {row['menge']:>5} {_fit(provider, 11)} {str(row['detected_at'])[:10]}"
+            attr = curses.color_pair(2) if index == selected else curses.color_pair(1)
+            _safe_addstr(
+                win, index - top + 3, 1, line[: width - 4].ljust(width - 4), attr
+            )
+        draw_footer_line(win, height - 4, 1, width - 4, t("removed_footer"))
+        win.refresh()
+        key = win.get_wch()
+        if key == curses.KEY_MOUSE:
+            event = mouse_model.read_event()
+            footer = _mouse_footer_key(event)
+            if footer is not None:
+                key = footer
+            elif mouse_model.inside(event, 1, 1, height - 2, width - 2):
+                if event.kind == "wheel":
+                    selected = max(0, min(len(rows) - 1, selected + event.step))
+                elif event.clicked and 4 <= event.y < 4 + visible:
+                    index = top + event.y - 4
+                    if index < len(rows):
+                        selected = index
+                        if event.x <= 4 or event.kind == "double":
+                            token = _removed_product_key(rows[index])
+                            marked.symmetric_difference_update({token})
+                continue
+            else:
+                continue
+        if key in (27, "\x1b", curses.KEY_F9):
+            return
+        if key in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_PPAGE, curses.KEY_NPAGE):
+            step = {
+                curses.KEY_UP: -1,
+                curses.KEY_DOWN: 1,
+                curses.KEY_PPAGE: -visible,
+                curses.KEY_NPAGE: visible,
+            }[key]
+            selected = max(0, min(len(rows) - 1, selected + step))
+        elif key == curses.KEY_HOME:
+            selected = 0
+        elif key == curses.KEY_END:
+            selected = max(0, len(rows) - 1)
+        elif key == " " and rows:
+            marked.symmetric_difference_update({_removed_product_key(rows[selected])})
+        elif key in ("a", "A"):
+            all_keys = {_removed_product_key(row) for row in rows}
+            marked = set() if marked == all_keys else all_keys
+        elif key == curses.KEY_F4 and rows:
+            item_info_dialog(stdscr, rows[selected])
+        elif key in (curses.KEY_F5, curses.KEY_F6) and marked:
+            decision = "deleted" if key == curses.KEY_F5 else "local"
+            if not confirm_box(
+                stdscr,
+                t("removed_title"),
+                t("removed_confirm_" + decision, count=len(marked)),
+                default_yes=decision != "deleted",
+            ):
+                continue
+            result = run_background_action_dialog(
+                stdscr,
+                t("removed_title"),
+                lambda: resolve_removed_products(marked, decision),
+            )
+            lines = [t("removed_done", count=result["changed"])]
+            if result["blocked"]:
+                lines += [t("removed_blocked")] + result["blocked"]
+            menu_info_dialog(stdscr, t("removed_title"), lines)
+            rows = get_removed_products()
+            marked.intersection_update({_removed_product_key(row) for row in rows})
+        elif key == curses.KEY_F2:
+            rows = get_removed_products()
+            marked.intersection_update({_removed_product_key(row) for row in rows})
+
 
 def delete_item(stdscr, item):
 

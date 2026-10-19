@@ -47,6 +47,7 @@ from shipping.history import (
 )
 from shipping.schema import apply_app_schema, collect_schema_issues
 from shipping.shop import assert_shop_system
+from shipping.removed_products import ignored_variant_ids, reconcile_snapshot, retained_skus
 from sync_version import SYNC_VERSION
 
 load_dotenv()
@@ -1502,14 +1503,23 @@ def get_all_product_variants():
 
     variants = []
     after = None
+    seen_cursors = set()
     while True:
         data = graphql_request(query, {"after": after})
         page = data["productVariants"]
+        if not isinstance(page["nodes"], list) or type(page["pageInfo"]["hasNextPage"]) is not bool:
+            raise RuntimeError("Unvollstaendige Produktvarianten-Seite; Abgleich abgebrochen.")
+        if page['pageInfo']['hasNextPage'] and not page['nodes']:
+            raise RuntimeError("Leere Folgeseite im Produktkatalog; Abgleich abgebrochen.")
         variants.extend(page["nodes"])
         log_info("Produktvarianten-Seite geladen: gesamt=%s has_next=%s", len(variants), page["pageInfo"]["hasNextPage"])
         if not page["pageInfo"]["hasNextPage"]:
             return variants
-        after = page["pageInfo"]["endCursor"]
+        next_cursor = page["pageInfo"]["endCursor"]
+        if not next_cursor or next_cursor in seen_cursors:
+            raise RuntimeError("Produktvarianten-Paginierung unvollstaendig; Abgleich abgebrochen.")
+        seen_cursors.add(next_cursor)
+        after = next_cursor
         time.sleep(0.5)
 
 
@@ -1997,155 +2007,169 @@ def sync_inventory_levels():
 
 def sync_products():
     variants = get_all_product_variants()
+    seen_ids = [variant.get("id") for variant in variants]
+    if any(not value or not isinstance(value, str) for value in seen_ids) or len(set(seen_ids)) != len(seen_ids):
+        raise RuntimeError("Unvollstaendiger oder doppelter Variantenkatalog; Loeschabgleich abgebrochen.")
     product_ids = set()
     imported_variants = 0
     without_sku_variants = 0
 
     con = db()
-    cur = con.cursor()
+    try:
+        cur = con.cursor()
 
-    for variant in variants:
-        product = variant.get("product") or {}
-        inventory_item = variant.get("inventoryItem") or {}
+        ignored = ignored_variant_ids(cur, 'shopify')
+        protected_skus = retained_skus(cur)
+        for variant in variants:
+            if variant['id'] in ignored:
+                continue
+            product = variant.get("product") or {}
+            inventory_item = variant.get("inventoryItem") or {}
 
-        product_id = product.get("id")
-        if product_id:
-            product_ids.add(product_id)
+            product_id = product.get("id")
+            if product_id:
+                product_ids.add(product_id)
 
-        display_sku = _display_sku_for_variant(variant, inventory_item)
-        if not display_sku:
-            without_sku_variants += 1
-        sku = _storage_sku_for_variant(variant, inventory_item)
+            display_sku = _display_sku_for_variant(variant, inventory_item)
+            if not display_sku:
+                without_sku_variants += 1
+            sku = _storage_sku_for_variant(variant, inventory_item)
+            if sku in protected_skus:
+                sku = '__shopify_variant__' + variant['id'].rsplit('/', 1)[-1]
 
-        variant_id = variant.get("id")
-        inventory_item_id = _canonical_inventory_item_id(inventory_item.get("id"))
-        sku = _reconcile_item_identity(cur, sku, variant_id, inventory_item_id)
-        barcode = variant.get("barcode")
-        price = variant.get("price")
-        compare_at_price = variant.get("compareAtPrice")
-        weight_grams = _weight_grams_from_measurement(inventory_item.get("measurement"))
-        unit_cost = inventory_item.get("unitCost") or {}
-        qty = int(variant.get("inventoryQuantity") or 0)
-        log_info("Import sku=%s qty=%s", display_sku or "-/-", qty)
-        imported_variants += 1
+            variant_id = variant.get("id")
+            inventory_item_id = _canonical_inventory_item_id(inventory_item.get("id"))
+            sku = _reconcile_item_identity(cur, sku, variant_id, inventory_item_id)
+            barcode = variant.get("barcode")
+            price = variant.get("price")
+            compare_at_price = variant.get("compareAtPrice")
+            weight_grams = _weight_grams_from_measurement(inventory_item.get("measurement"))
+            unit_cost = inventory_item.get("unitCost") or {}
+            qty = int(variant.get("inventoryQuantity") or 0)
+            log_info("Import sku=%s qty=%s", display_sku or "-/-", qty)
+            imported_variants += 1
 
-        cur.execute("""
-            INSERT INTO items(
+            cur.execute("""
+                INSERT INTO items(
+                    sku,
+                    name,
+                    display_sku,
+                    menge,
+                    available,
+                    unavailable,
+                    committed,
+                    reserved,
+                    shop_product_id,
+                    shop_variant_id,
+                    shop_inventory_item_id,
+                    barcode,
+                    shop_product_status,
+                    shop_description,
+                    shop_price,
+                    shop_compare_at_price,
+                    shop_unit_cost,
+                    shop_unit_cost_currency,
+                    shop_weight_grams,
+                    sync_status,
+                    last_sync,
+                    updated_at
+                )
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'ok',NOW(),NOW())
+                ON CONFLICT (sku)
+                DO UPDATE SET
+                    name = CASE
+                        WHEN COALESCE(items.shop_product_dirty, FALSE) = TRUE THEN items.name
+                        ELSE EXCLUDED.name
+                    END,
+                    display_sku = CASE
+                        WHEN COALESCE(items.shop_product_dirty, FALSE) = TRUE THEN items.display_sku
+                        ELSE EXCLUDED.display_sku
+                    END,
+                    menge = CASE
+                        WHEN items.dirty = TRUE THEN items.menge
+                        ELSE EXCLUDED.menge
+                    END,
+                    available = CASE
+                        WHEN items.dirty = TRUE THEN items.available
+                        ELSE EXCLUDED.available
+                    END,
+                    unavailable = COALESCE(items.unavailable, EXCLUDED.unavailable),
+                    committed = COALESCE(items.committed, EXCLUDED.committed),
+                    reserved = COALESCE(items.reserved, EXCLUDED.reserved),
+                    shop_product_id = EXCLUDED.shop_product_id,
+                    shop_variant_id = EXCLUDED.shop_variant_id,
+                    shop_inventory_item_id = EXCLUDED.shop_inventory_item_id,
+                    barcode = CASE
+                        WHEN COALESCE(items.shop_product_dirty, FALSE) = TRUE THEN items.barcode
+                        ELSE EXCLUDED.barcode
+                    END,
+                    shop_product_status = CASE
+                        WHEN COALESCE(items.shop_product_dirty, FALSE) = TRUE THEN items.shop_product_status
+                        ELSE EXCLUDED.shop_product_status
+                    END,
+                    shop_description = CASE
+                        WHEN COALESCE(items.shop_product_dirty, FALSE) = TRUE THEN items.shop_description
+                        ELSE EXCLUDED.shop_description
+                    END,
+                    shop_price = CASE
+                        WHEN COALESCE(items.shop_product_dirty, FALSE) = TRUE THEN items.shop_price
+                        ELSE EXCLUDED.shop_price
+                    END,
+                    shop_compare_at_price = CASE
+                        WHEN COALESCE(items.shop_product_dirty, FALSE) = TRUE THEN items.shop_compare_at_price
+                        ELSE EXCLUDED.shop_compare_at_price
+                    END,
+                    shop_unit_cost = CASE
+                        WHEN COALESCE(items.shop_product_dirty, FALSE) = TRUE THEN items.shop_unit_cost
+                        ELSE EXCLUDED.shop_unit_cost
+                    END,
+                    shop_unit_cost_currency = CASE
+                        WHEN COALESCE(items.shop_product_dirty, FALSE) = TRUE THEN items.shop_unit_cost_currency
+                        ELSE EXCLUDED.shop_unit_cost_currency
+                    END,
+                    shop_weight_grams = CASE
+                        WHEN COALESCE(items.shop_product_dirty, FALSE) = TRUE THEN items.shop_weight_grams
+                        ELSE EXCLUDED.shop_weight_grams
+                    END,
+                    last_sync = NOW(),
+                    sync_status = CASE
+                        WHEN COALESCE(items.shop_product_dirty, FALSE) = TRUE THEN items.sync_status
+                        ELSE 'ok'
+                    END,
+                    updated_at = NOW(),
+                    dirty = CASE
+                        WHEN items.dirty = TRUE AND items.available = EXCLUDED.available THEN FALSE
+                        ELSE items.dirty
+                    END
+                """,
+            (
                 sku,
-                name,
+                product.get("title"),
                 display_sku,
-                menge,
-                available,
-                unavailable,
-                committed,
-                reserved,
-                shop_product_id,
-                shop_variant_id,
-                shop_inventory_item_id,
+                qty,
+                qty,
+                0,
+                0,
+                0,
+                product_id,
+                variant_id,
+                inventory_item_id,
                 barcode,
-                shop_product_status,
-                shop_description,
-                shop_price,
-                shop_compare_at_price,
-                shop_unit_cost,
-                shop_unit_cost_currency,
-                shop_weight_grams,
-                sync_status,
-                last_sync,
-                updated_at
-            )
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'ok',NOW(),NOW())
-            ON CONFLICT (sku)
-            DO UPDATE SET
-                name = CASE
-                    WHEN COALESCE(items.shop_product_dirty, FALSE) = TRUE THEN items.name
-                    ELSE EXCLUDED.name
-                END,
-                display_sku = CASE
-                    WHEN COALESCE(items.shop_product_dirty, FALSE) = TRUE THEN items.display_sku
-                    ELSE EXCLUDED.display_sku
-                END,
-                menge = CASE
-                    WHEN items.dirty = TRUE THEN items.menge
-                    ELSE EXCLUDED.menge
-                END,
-                available = CASE
-                    WHEN items.dirty = TRUE THEN items.available
-                    ELSE EXCLUDED.available
-                END,
-                unavailable = COALESCE(items.unavailable, EXCLUDED.unavailable),
-                committed = COALESCE(items.committed, EXCLUDED.committed),
-                reserved = COALESCE(items.reserved, EXCLUDED.reserved),
-                shop_product_id = EXCLUDED.shop_product_id,
-                shop_variant_id = EXCLUDED.shop_variant_id,
-                shop_inventory_item_id = EXCLUDED.shop_inventory_item_id,
-                barcode = CASE
-                    WHEN COALESCE(items.shop_product_dirty, FALSE) = TRUE THEN items.barcode
-                    ELSE EXCLUDED.barcode
-                END,
-                shop_product_status = CASE
-                    WHEN COALESCE(items.shop_product_dirty, FALSE) = TRUE THEN items.shop_product_status
-                    ELSE EXCLUDED.shop_product_status
-                END,
-                shop_description = CASE
-                    WHEN COALESCE(items.shop_product_dirty, FALSE) = TRUE THEN items.shop_description
-                    ELSE EXCLUDED.shop_description
-                END,
-                shop_price = CASE
-                    WHEN COALESCE(items.shop_product_dirty, FALSE) = TRUE THEN items.shop_price
-                    ELSE EXCLUDED.shop_price
-                END,
-                shop_compare_at_price = CASE
-                    WHEN COALESCE(items.shop_product_dirty, FALSE) = TRUE THEN items.shop_compare_at_price
-                    ELSE EXCLUDED.shop_compare_at_price
-                END,
-                shop_unit_cost = CASE
-                    WHEN COALESCE(items.shop_product_dirty, FALSE) = TRUE THEN items.shop_unit_cost
-                    ELSE EXCLUDED.shop_unit_cost
-                END,
-                shop_unit_cost_currency = CASE
-                    WHEN COALESCE(items.shop_product_dirty, FALSE) = TRUE THEN items.shop_unit_cost_currency
-                    ELSE EXCLUDED.shop_unit_cost_currency
-                END,
-                shop_weight_grams = CASE
-                    WHEN COALESCE(items.shop_product_dirty, FALSE) = TRUE THEN items.shop_weight_grams
-                    ELSE EXCLUDED.shop_weight_grams
-                END,
-                last_sync = NOW(),
-                sync_status = CASE
-                    WHEN COALESCE(items.shop_product_dirty, FALSE) = TRUE THEN items.sync_status
-                    ELSE 'ok'
-                END,
-                updated_at = NOW(),
-                dirty = CASE
-                    WHEN items.dirty = TRUE AND items.available = EXCLUDED.available THEN FALSE
-                    ELSE items.dirty
-                END
-            """,
-        (
-            sku,
-            product.get("title"),
-            display_sku,
-            qty,
-            qty,
-            0,
-            0,
-            0,
-            product_id,
-            variant_id,
-            inventory_item_id,
-            barcode,
-            product.get("status"),
-            product.get("descriptionHtml"),
-            price,
-            compare_at_price,
-            unit_cost.get("amount"),
-            unit_cost.get("currencyCode"),
-            weight_grams,
-        ))
+                product.get("status"),
+                product.get("descriptionHtml"),
+                price,
+                compare_at_price,
+                unit_cost.get("amount"),
+                unit_cost.get("currencyCode"),
+                weight_grams,
+            ))
 
-    con.commit()
-    con.close()
+        removed = reconcile_snapshot(cur, 'shopify', seen_ids)
+        con.commit()
+    finally:
+        con.close()
+    if removed:
+        log_info("Im Shop entfernte Varianten zur lokalen Pruefung uebernommen: %s", removed)
     log_info(
         "Produkte synchronisiert: varianten=%s importiert=%s ohne_sku=%s produkte=%s",
         len(variants),
@@ -2183,6 +2207,7 @@ def get_all_orders():
               sku
               quantity
               unfulfilledQuantity
+              variant { id }
             }
           }
           fulfillmentOrders(first: 20) {
@@ -2209,6 +2234,7 @@ def get_all_orders():
                     id
                     name
                     sku
+                    variant { id }
                   }
                 }
               }
@@ -2438,13 +2464,14 @@ def sync_orders():
                     order["id"],
                     index,
                     line_item.get("id"),
-                    line_item.get("sku"),
+                    _sku_for_shop_line(cur, line_item.get("sku"), (line_item.get('variant') or {}).get('id')),
                     line_item["name"],
                     line_item["quantity"],
                     max(0, int(line_item.get("quantity") or 0) - int(line_item.get("unfulfilledQuantity") or 0)),
                 ),
             )
-        fulfillment_orders_payload, fulfillment_order_items_payload = _build_fulfillment_order_records(order)
+        fulfillment_orders_payload, fulfillment_order_items_payload = _build_fulfillment_order_records(
+            order, lambda sku, variant_id: _sku_for_shop_line(cur, sku, variant_id))
         for fulfillment_order in fulfillment_orders_payload:
             location_id = fulfillment_order.get("assigned_location_id")
             if location_id:
@@ -2593,7 +2620,15 @@ def _assigned_location_payload(fulfillment_order):
     }
 
 
-def _build_fulfillment_order_records(order):
+def _sku_for_shop_line(cur, sku, variant_id):
+    if not variant_id:
+        return sku
+    cur.execute('SELECT sku FROM items WHERE shop_variant_id=%s', (variant_id,))
+    rows = cur.fetchall()
+    return (rows[0]['sku'] if isinstance(rows[0], dict) else rows[0][0]) if rows else sku
+
+
+def _build_fulfillment_order_records(order, sku_resolver=None):
     orders_payload = []
     items_payload = []
     for fulfillment_order in _iter_fulfillment_orders(order):
@@ -2620,13 +2655,16 @@ def _build_fulfillment_order_records(order):
             if not fulfillment_order_line_item_id:
                 continue
             line_item = line.get("lineItem") or {}
+            line_sku = (line.get("sku") or line_item.get("sku") or "").strip() or None
+            if sku_resolver:
+                line_sku = sku_resolver(line_sku, (line_item.get('variant') or {}).get('id'))
             items_payload.append(
                 {
                     "fulfillment_order_line_item_id": fulfillment_order_line_item_id,
                     "fulfillment_order_id": fulfillment_order_id,
                     "order_id": order["id"],
                     "order_line_item_id": (line_item.get("id") or "").strip() or None,
-                    "sku": (line.get("sku") or line_item.get("sku") or "").strip() or None,
+                    "sku": line_sku,
                     "title": (line_item.get("name") or line.get("productTitle") or "-").strip() or "-",
                     "quantity": int(line.get("totalQuantity") or 0),
                     "remaining_quantity": int(line.get("remainingQuantity") or 0),
