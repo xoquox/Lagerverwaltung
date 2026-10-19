@@ -154,6 +154,24 @@ class ShopifySyncLoggingTests(unittest.TestCase):
         self.assertIn("INSERT INTO service_runtime_state", query)
         self.assertEqual(params[0], self.shopify_sync.SYNC_VERSION)
         self.assertEqual(params[1], "running")
+        self.assertEqual(query.count("%s"), len(params))
+        self.assertIn("status = COALESCE(%s, service_runtime_state.status)", query)
+        self.assertEqual(params[-2], "running")
+
+    def test_variant_cost_accepts_localized_decimal_amounts(self):
+        for value, expected in (("12,34", "12.34"), ("1.234,56", "1234.56"), ("1,234.56", "1234.56"), ("0", "0")):
+            with self.subTest(value=value):
+                variant = self.shopify_sync._variant_input_from_row(
+                    {"sku": "SKU", "display_sku": "SKU", "shop_unit_cost": value}
+                )
+                self.assertEqual(variant["inventoryItem"]["cost"], expected)
+
+    def test_variant_cost_rejects_invalid_or_nonfinite_amounts(self):
+        for value in ("invalid", "NaN", "Infinity", "-Infinity"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.shopify_sync._variant_input_from_row(
+                    {"sku": "SKU", "display_sku": "SKU", "shop_unit_cost": value}
+                )
 
     def test_iter_fulfillments_accepts_plain_list_shape(self):
         order = {

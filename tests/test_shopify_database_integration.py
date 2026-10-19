@@ -81,6 +81,20 @@ class ShopifyDatabaseTests(unittest.TestCase):
         )
         self.assertEqual(self.row("SELECT menge,dirty FROM items"), (25, True))
 
+    def test_runtime_status_survives_heartbeat_without_status(self):
+        with mock.patch.object(self.sync, "db", side_effect=self.worker_connection):
+            self.sync.update_service_runtime_state(mark_seen=True)
+            self.assertEqual(
+                self.row("SELECT status FROM service_runtime_state WHERE service='shopify-sync'"),
+                ("unknown",),
+            )
+            self.sync.update_service_runtime_state(status="ok", mark_pull=True)
+            self.sync.update_service_runtime_state(mark_seen=True)
+            self.assertEqual(
+                self.row("SELECT status, last_pull_at IS NOT NULL FROM service_runtime_state WHERE service='shopify-sync'"),
+                ("ok", True),
+            )
+
     def test_inventory_ack_clears_the_unchanged_revision(self):
         with (
             mock.patch.object(self.sync, "db", side_effect=self.worker_connection),
