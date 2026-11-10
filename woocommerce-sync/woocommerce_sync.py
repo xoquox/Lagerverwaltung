@@ -60,15 +60,15 @@ def main(argv=None):
                 from woo_sync.warehouse import migrate
 
                 with pg.cursor() as cur:
-                    apply_app_schema(cur, "woocommerce")
-                    migrate(cur)
+                    apply_app_schema(cur, config.warehouse_system)
+                    migrate(cur, shared=config.shared_database)
                 pg.commit()
                 print("WooCommerce-Schema eingerichtet.")
                 return 0
             from shipping.shop import assert_shop_system
 
             with pg.cursor() as cur:
-                assert_shop_system(cur, "woocommerce")
+                assert_shop_system(cur, config.warehouse_system)
             mysql = connect_mysql(config)
             if args.command == "doctor":
                 from woo_sync.bridge import Bridge
@@ -83,7 +83,12 @@ def main(argv=None):
                             "store_id": info["store_id"],
                             "mode": config.mode,
                             "capabilities": info["capabilities"],
-                            "stock_mirror": Mirror(Warehouse(pg)).state(),
+                            "stock_mirror": Mirror(
+                                Warehouse(
+                                    pg,
+                                    shared=config.shared_database,
+                                )
+                            ).state(),
                         }
                     )
                 )
@@ -97,9 +102,11 @@ def main(argv=None):
                     raise RuntimeError(
                         "Abgleich noch nicht vollstaendig; Umschaltung angehalten."
                     )
-                Mirror(Warehouse(pg)).promote(config.source_max_age)
+                Mirror(Warehouse(pg, shared=config.shared_database)).promote(
+                    config.source_max_age
+                )
                 print(
-                    "Bestandsspiegel beendet. WOO_SYNC_MODE=read-write setzen und Woo-Sync starten."
+                    "Bestandsspiegel beendet. WOO_SYNC_MODE=read-write setzen, Lager-MC auf WooCommerce und Standort WooCommerce einstellen und Woo-Sync starten."
                 )
                 return 0
             if args.command == "once":

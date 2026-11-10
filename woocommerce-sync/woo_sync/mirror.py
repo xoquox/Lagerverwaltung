@@ -1,4 +1,4 @@
-"""One-way sellable stock handover. Source connections are always read-only."""
+"""One-way sellable stock handover, including a shared warehouse database."""
 
 from collections import Counter
 from .protocol import json_text, number
@@ -22,7 +22,7 @@ def migrate(cur):
     DECLARE mirroring boolean;
     BEGIN
         SELECT enabled INTO mirroring FROM woocommerce_stock_mirror WHERE id=1 FOR SHARE;
-        IF mirroring AND (
+        IF mirroring AND (SELECT shop_system FROM shop_configuration WHERE id=1)='woocommerce' AND (
             (TG_TABLE_NAME='items' AND to_jsonb(NEW)->>'shop_variant_id' IS NOT NULL AND (COALESCE((to_jsonb(NEW)->>'dirty')::boolean,FALSE)
                 OR COALESCE((to_jsonb(NEW)->>'shop_product_dirty')::boolean,FALSE)))
             OR (TG_TABLE_NAME='item_location_inventory' AND COALESCE((to_jsonb(NEW)->>'dirty')::boolean,FALSE)
@@ -40,13 +40,18 @@ def migrate(cur):
         )
 
 
-def read_source(config):
+def read_source(config, connection=None):
     import psycopg2
     from psycopg2.extras import RealDictCursor
 
-    con = psycopg2.connect(**config.stock_source, cursor_factory=RealDictCursor)
+    con = (
+        connection
+        if connection is not None
+        else psycopg2.connect(**config.stock_source, cursor_factory=RealDictCursor)
+    )
     try:
-        con.set_session(readonly=True, isolation_level="REPEATABLE READ")
+        if connection is None:
+            con.set_session(readonly=True, isolation_level="REPEATABLE READ")
         with con.cursor() as cur:
             assert_shop_system(cur, "shopify")
             cur.execute(
@@ -54,9 +59,12 @@ def read_source(config):
                 inet_server_port() port FROM pg_database WHERE datname=current_database()"""
             )
             identity = json_text(cur.fetchone())
-            cur.execute("""SELECT last_pull_at, status,
+            cur.execute(
+                """SELECT last_pull_at, status,
                 EXTRACT(EPOCH FROM clock_timestamp()-last_pull_at) age
-                FROM service_runtime_state WHERE service='shopify-sync'""")
+                FROM service_runtime_state WHERE service='shopify-sync'"""
+                + (" FOR SHARE" if connection is not None else "")
+            )
             runtime = cur.fetchone()
             if (
                 not runtime
@@ -85,7 +93,8 @@ def read_source(config):
                 identity=identity, pull_at=runtime["last_pull_at"], rows=cur.fetchall()
             )
     finally:
-        con.close()
+        if connection is None:
+            con.close()
 
 
 def plan_stock(source_rows, targets):
@@ -159,6 +168,16 @@ class Mirror:
             )
 
     def _clean(self, cur):
+        if self.w.shared:
+            cur.execute(
+                """SELECT EXISTS(SELECT 1 FROM woocommerce_sync_commands
+                WHERE status IN ('pending','submitted') AND origin <> 'mirror') blocked"""
+            )
+            if cur.fetchone()["blocked"]:
+                raise RuntimeError(
+                    "Offene Woo-Schreibauftraege verhindern den Spiegelbetrieb."
+                )
+            return
         cur.execute(
             """SELECT EXISTS(SELECT 1 FROM items WHERE shop_variant_id IS NOT NULL AND (dirty OR shop_product_dirty))
             OR EXISTS(SELECT 1 FROM item_location_inventory ili JOIN items i USING(sku) WHERE ili.dirty AND i.shop_variant_id IS NOT NULL)
@@ -187,11 +206,20 @@ class Mirror:
                     "Bestandsspiegel ist an eine andere Quelldatenbank oder einen anderen Standort gebunden."
                 )
             self._clean(cur)
-            cur.execute(
-                """SELECT i.sku,e.payload remote FROM items i JOIN woocommerce_sync_entities e
+            if self.w.shared:
+                self.w.refresh_links(cur)
+                cur.execute(
+                    """SELECT COALESCE(l.sku,'wc:variant:' || e.entity_id::text) sku,e.payload remote
+                    FROM woocommerce_sync_entities e LEFT JOIN shop_item_links l
+                    ON l.shop_system='woocommerce' AND l.variant_id='wc:variant:' || e.entity_id::text
+                    WHERE e.kind='product' AND e.payload IS NOT NULL"""
+                )
+            else:
+                cur.execute(
+                    """SELECT i.sku,e.payload remote FROM items i JOIN woocommerce_sync_entities e
                 ON e.kind='product' AND i.shop_variant_id='wc:variant:' || e.entity_id::text
                 WHERE e.payload IS NOT NULL"""
-            )
+                )
             targets = cur.fetchall()
             for target in targets:
                 target["committed"] = self.w._committed(cur, target["remote"]["id"])
@@ -242,6 +270,12 @@ class Mirror:
 
     def promote(self, max_age):
         with self.con.cursor() as cur:
+            if self.w.shared:
+                cur.execute("SELECT pg_advisory_xact_lock(178245902)")
+                self.w.assert_database(cur)
+                cur.execute(
+                    "LOCK TABLE items,item_location_inventory,shop_item_links,shop_orders,shop_fulfillment_jobs IN SHARE ROW EXCLUSIVE MODE"
+                )
             cur.execute(
                 """SELECT *,EXTRACT(EPOCH FROM clock_timestamp()-checked_at) age,
                 EXTRACT(EPOCH FROM clock_timestamp()-source_pull_at) source_age
@@ -267,7 +301,87 @@ class Mirror:
                 raise RuntimeError(
                     "Umschaltung gesperrt: frischen vollstaendigen Bestandsabgleich ohne Unterschiede, Zuordnungsfehler oder offene Auftraege abwarten."
                 )
+            if self.w.shared:
+                self._promote_shared(cur, state)
             cur.execute(
                 "UPDATE woocommerce_stock_mirror SET enabled=FALSE,promoted_at=clock_timestamp() WHERE id=1"
             )
         self.con.commit()
+
+    def _promote_shared(self, cur, state):
+        """Switch the primary provider atomically; retain item keys and order history."""
+        cur.execute(
+            """SELECT EXISTS(SELECT 1 FROM items WHERE dirty OR shop_product_dirty)
+            OR EXISTS(SELECT 1 FROM item_location_inventory WHERE dirty OR committed<>0 OR unavailable<>0 OR reserved<>0)
+            OR EXISTS(SELECT 1 FROM shop_fulfillment_jobs WHERE status IN ('pending','processing'))
+            OR EXISTS(SELECT 1 FROM shop_orders o JOIN shop_order_items oi USING(order_id)
+                WHERE o.source IN ('shopify','custom') AND LOWER(COALESCE(o.fulfillment_status,'unfulfilled'))
+                NOT IN ('fulfilled','cancelled','canceled') AND oi.quantity>oi.fulfilled_quantity) blocked"""
+        )
+        if cur.fetchone()["blocked"]:
+            raise RuntimeError(
+                "Umschaltung gesperrt: offene Shopify-/Lokalauftraege, Reservierungen und lokale Aenderungen zuerst abschliessen."
+            )
+        self.w.refresh_links(cur)
+        cur.execute(
+            """SELECT i.sku FROM items i WHERE i.shop_variant_id IS NOT NULL AND NOT i.external_fulfillment
+            AND NOT EXISTS(SELECT 1 FROM shop_item_links l WHERE l.shop_system='woocommerce' AND l.sku=i.sku) LIMIT 1"""
+        )
+        if cur.fetchone():
+            raise RuntimeError(
+                "Umschaltung gesperrt: Shopify-Artikel ohne eindeutige Woo-Zuordnung."
+            )
+        cur.execute(
+            """SELECT i.sku,i.display_sku,i.external_fulfillment,ili.menge,ili.committed,ili.unavailable
+            FROM items i LEFT JOIN item_location_inventory ili ON ili.sku=i.sku AND ili.location_id=%s
+            WHERE i.shop_variant_id IS NOT NULL""",
+            (state["location_id"],),
+        )
+        sources = cur.fetchall()
+        cur.execute(
+            """SELECT l.sku,e.payload remote FROM shop_item_links l JOIN woocommerce_sync_entities e
+            ON l.variant_id='wc:variant:' || e.entity_id::text AND e.kind='product'
+            WHERE l.shop_system='woocommerce' AND e.payload IS NOT NULL"""
+        )
+        targets = cur.fetchall()
+        for target in targets:
+            target.update(
+                committed=self.w._committed(cur, target["remote"]["id"]), manual=0
+            )
+        changes, issues = plan_stock(sources, targets)
+        if changes or issues:
+            raise RuntimeError(
+                "Umschaltung gesperrt: Bestaende oder Zuordnungen haben sich seit dem Abgleich geaendert."
+            )
+        cur.execute(
+            """INSERT INTO shop_item_links(shop_system,variant_id,sku,product_id,inventory_item_id)
+            SELECT 'shopify',shop_variant_id,sku,shop_product_id,shop_inventory_item_id FROM items
+            WHERE shop_variant_id IS NOT NULL ON CONFLICT(shop_system,variant_id) DO UPDATE
+            SET sku=EXCLUDED.sku,product_id=EXCLUDED.product_id,inventory_item_id=EXCLUDED.inventory_item_id"""
+        )
+        # Preserve physical stock and storage locations; move only the selected fulfilment location.
+        cur.execute(
+            "INSERT INTO shop_locations(location_id,name,fulfills_online_orders) VALUES('wc:location:main','WooCommerce',TRUE) ON CONFLICT DO NOTHING"
+        )
+        cur.execute(
+            """UPDATE item_location_inventory ili SET location_id=%s
+            WHERE ili.location_id=%s AND EXISTS(SELECT 1 FROM shop_item_links l
+                WHERE l.shop_system='woocommerce' AND l.sku=ili.sku)""",
+            ("wc:location:main", state["location_id"]),
+        )
+        cur.execute(
+            """UPDATE items SET shop_variant_id=NULL,shop_product_id=NULL,shop_inventory_item_id=NULL,
+            sync_status='local',shop_product_sync_action=NULL,shop_product_sync_error=NULL"""
+        )
+        cur.execute(
+            """UPDATE items i SET shop_variant_id=l.variant_id,shop_product_id=l.product_id,
+            shop_inventory_item_id=l.inventory_item_id,sync_status='synced'
+            FROM shop_item_links l WHERE l.shop_system='woocommerce' AND l.sku=i.sku"""
+        )
+        cur.execute(
+            "UPDATE shop_configuration SET shop_system='woocommerce' WHERE id=1"
+        )
+        for target in targets:
+            if target["sku"]:
+                self.w._product(cur, target["remote"])
+        self.w._totals(cur)

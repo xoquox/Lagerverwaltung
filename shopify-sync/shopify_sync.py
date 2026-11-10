@@ -3,6 +3,7 @@ import time
 import json
 import argparse
 import datetime
+from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 import logging
 import secrets
@@ -2341,7 +2342,7 @@ def sync_customers():
     customers = get_all_customers()
     con = db()
     cur = con.cursor()
-    cur.execute("TRUNCATE TABLE shop_customers")
+    cur.execute("DELETE FROM shop_customers WHERE customer_id NOT LIKE 'wc:%'")
 
     for customer in customers:
         default_address = customer.get("defaultAddress") or {}
@@ -2903,6 +2904,7 @@ def claim_fulfillment_jobs(limit=20):
         db,
         cursor_factory=psycopg2.extras.RealDictCursor,
         limit=limit,
+        source="shopify",
     )
 
 
@@ -2962,6 +2964,20 @@ def verify_shop_database():
         con.close()
 
 
+@contextmanager
+def shopify_cycle_guard():
+    """Keep a provider handover from racing an active Shopify sync cycle."""
+    con = db()
+    try:
+        with con.cursor() as cur:
+            cur.execute("SELECT pg_advisory_lock_shared(178245902)")
+            assert_shop_system(cur, "shopify")
+        con.commit()
+        yield
+    finally:
+        con.close()
+
+
 def run_sync_loop():
     issues = database_schema_issues()
     if issues:
@@ -2984,18 +3000,19 @@ def run_sync_loop():
             SYNC_LOG_PATH,
         )
         try:
-            ok_jobs, failed_jobs = process_fulfillment_jobs(limit=20)
-            if ok_jobs or failed_jobs:
-                log_info("Fulfillment Jobs verarbeitet: ok=%s failed=%s", ok_jobs, failed_jobs)
-            pushed_products = push_product_changes()
-            pushed_inventory = push_inventory_changes()
-            if ok_jobs > 0 or pushed_products > 0 or pushed_inventory > 0:
-                update_service_runtime_state(mark_seen=True, mark_push=True)
-            sync_products()
-            sync_inventory_levels()
-            sync_customers()
-            sync_orders()
-            update_service_runtime_state(status="ok", mark_seen=True, mark_pull=True, mark_finished=True, clear_error=True)
+            with shopify_cycle_guard():
+                ok_jobs, failed_jobs = process_fulfillment_jobs(limit=20)
+                if ok_jobs or failed_jobs:
+                    log_info("Fulfillment Jobs verarbeitet: ok=%s failed=%s", ok_jobs, failed_jobs)
+                pushed_products = push_product_changes()
+                pushed_inventory = push_inventory_changes()
+                if ok_jobs > 0 or pushed_products > 0 or pushed_inventory > 0:
+                    update_service_runtime_state(mark_seen=True, mark_push=True)
+                sync_products()
+                sync_inventory_levels()
+                sync_customers()
+                sync_orders()
+                update_service_runtime_state(status="ok", mark_seen=True, mark_pull=True, mark_finished=True, clear_error=True)
         except Exception as exc:
             update_service_runtime_state(status="error", mark_seen=True, mark_finished=True, last_error=str(exc))
             log_exception("Sync-Fehler: %s", exc)

@@ -303,6 +303,7 @@ class UiHelperTests(unittest.TestCase):
             {
                 "order_id": "1",
                 "order_name": "2026-1",
+                "source": "shopify",
                 "shop_location_count": 1,
                 "active_location_remaining_qty": 2,
                 "fulfillment_status": "fulfilled",
@@ -310,6 +311,8 @@ class UiHelperTests(unittest.TestCase):
             {
                 "order_id": "2",
                 "order_name": "2026-2",
+                "source": "woocommerce",
+                "is_test": True,
                 "shop_location_count": 0,
                 "active_location_remaining_qty": 0,
                 "fulfillment_status": "fulfilled",
@@ -324,8 +327,8 @@ class UiHelperTests(unittest.TestCase):
             lambda order: f"Adresse {order['order_id']}",
         )
 
-        self.assertTrue(lines[0].startswith("[x][!] 2026-1"))
-        self.assertTrue(lines[1].startswith("[ ]    2026-2"))
+        self.assertTrue(lines[0].startswith("[x][!][S] 2026-1"))
+        self.assertTrue(lines[1].startswith("[ ]   [W:T] 2026-2"))
 
     def test_orders_footer_adds_active_filter_tags(self):
         from ui_orders import build_orders_footer

@@ -339,7 +339,7 @@ class ShopifySyncLoggingTests(unittest.TestCase):
         payload = json.loads(print_mock.call_args.args[0])
         self.assertEqual(payload["locations"][0]["location_name"], "Werkstatt")
 
-    def test_sync_customers_truncates_and_inserts_default_address(self):
+    def test_sync_customers_preserves_woo_customers_and_inserts_default_address(self):
         executed = []
 
         class FakeCursor:
@@ -383,7 +383,7 @@ class ShopifySyncLoggingTests(unittest.TestCase):
                 count = self.shopify_sync.sync_customers()
 
         self.assertEqual(count, 1)
-        self.assertTrue(any("TRUNCATE TABLE shop_customers" in query for query, _ in executed))
+        self.assertTrue(any("DELETE FROM shop_customers WHERE customer_id NOT LIKE 'wc:%'" in query for query, _ in executed))
         insert_query, insert_params = next((q, p) for q, p in executed if "INSERT INTO shop_customers" in q)
         self.assertIn("INSERT INTO shop_customers", insert_query)
         self.assertEqual(insert_params[0], "gid://shopify/Customer/1")

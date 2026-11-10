@@ -1,147 +1,144 @@
 # Bestandsspiegel fuer den Shopwechsel
 
-Waehrend der Shopvorbereitung fuehrt die Shopify-Lagerdatenbank die Bestaende.
-Der WooCommerce-Sync uebernimmt im Modus `stock-mirror` die verkaufbaren Mengen
-eines ausdruecklich gewaehlten Shopify-Standorts. Der neue Woo-Shop bleibt bis
-zur Umschaltung fuer Bestellungen geschlossen.
+Shopify und WooCommerce verwenden beim Uebergang eine gemeinsame Lagerdatenbank
+und eine Lager-MC-Oberflaeche. Shopify fuehrt waehrend der Vorbereitung die Artikel
+und Bestaende. Der WooCommerce-Sync uebertraegt im Modus `stock-mirror` die
+verkaufbaren Mengen an den neuen Shop.
 
 ```mermaid
 flowchart LR
     S[Shopify] <--> SS[Shopify-Sync]
-    SS <--> D1[(Lagerdatenbank 1)]
-    M1[Lager-MC 1] <--> D1
-    D1 -->|Bestand lesen| WS[Woo-Sync: stock-mirror]
-    WS <--> D2[(Lagerdatenbank 2)]
-    M2[Lager-MC 2] <--> D2
+    SS <--> DB[(Gemeinsame Lagerdatenbank)]
+    MC[Lager-MC] <--> DB
+    DB <--> WS[Woo-Sync: stock-mirror]
     WS <--> B[(Woo-Datenbankbruecke)]
-    B <--> W[Neuer Woo-Shop]
+    B <--> W[WooCommerce]
 ```
 
-Jeder Shop hat eine eigene Lagerdatenbank und eine eigene Sync-Konfiguration.
-Eine parallele Testumgebung besitzt ebenfalls einen eigenen Shop und eine
-eigene Lagerdatenbank. Die Lager-MC-Oberflaechen sind fuer die Hintergrunddienste
-optional. `--env` waehlt die Konfigurationsdatei einer Worker-Instanz.
+Beide Sync-Dienste laufen parallel. Lager-MC kommuniziert ausschliesslich mit
+PostgreSQL; der Woo-Sync greift auf die Brueckentabellen der Woo-Datenbank zu.
+Eine zusaetzliche Testinstallation besitzt eine eigene Lagerdatenbank und eigene
+Shopverbindungen.
 
-## Vorbereitung
+## Einrichtung
 
-1. Den Zielshop mit Produkten und eindeutigen SKUs befuellen. Einfache Produkte
-   und jede Variante erhalten eigene Bestandsverwaltung und deaktivierte
-   Nachbestellungen. Die SKUs muessen exakt mit den oeffentlichen Artikelnummern
-   der Quelle uebereinstimmen.
-2. Die WordPress-Datenbankbruecke auf Version 0.3.0 aktualisieren, einmal
-   deaktivieren und aktivieren und die
-   Schreibfreigabe `define('LAGER_MC_ALLOW_WRITES', true);` setzen.
-3. Fuer den neuen Woo-Shop eine eigene Lagerdatenbank und Konfiguration anlegen.
-   Die normalen `DB_*`-Werte benennen diese Ziel-Lagerdatenbank; `WOO_DB_*`
-   benennt die WordPress-Datenbank. Bestehende Testkonfigurationen bleiben separat.
-4. Auf der Shopify-Lagerdatenbank einen lesenden Benutzer mit CONNECT auf die
-   Datenbank, USAGE auf das Anwendungsschema und SELECT auf `shop_configuration`,
-   `service_runtime_state`, `shop_locations`, `items` und
-   `item_location_inventory` bereitstellen. Der Worker setzt seine Verbindung
-   zusaetzlich auf schreibgeschuetzte Transaktionen.
-5. In der Konfiguration der Zielinstanz ergaenzen:
+1. Lager-MC und den Shopify-Sync aktualisieren. Die gemeinsame Lagerdatenbank
+   mit `python scripts/run_db_migrations.py` migrieren. Das fuehrende Shopsystem
+   bleibt `shopify`.
+2. WooCommerce mit Produkten und eindeutigen SKUs befuellen. Jede verkaufbare
+   Variante erhaelt eine eigene Bestandsverwaltung und deaktivierte Nachbestellungen.
+   Die SKUs stimmen exakt mit den oeffentlichen Artikelnummern in Lager-MC ueberein.
+3. Die WordPress-Datenbankbruecke 0.3.0 aktivieren und die Schreibfreigabe
+   `define('LAGER_MC_ALLOW_WRITES', true);` setzen. Nach einem Plugin-Update einmal
+   deaktivieren und aktivieren. Datenbankrechte stehen in der
+   [WooCommerce-Sync-Anleitung](woocommerce-sync.md).
+4. Im Woo-Sync dieselben `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER` und `DB_PASS`
+   wie fuer Lager-MC und den Shopify-Sync eintragen. `WOO_DB_*` benennt die
+   WordPress-Datenbank des neuen Shops. Den Spiegelmodus und den Shopify-Standort
+   ergaenzen:
 
    ```dotenv
    WOO_SYNC_MODE=stock-mirror
-   STOCK_SOURCE_DB_HOST=shopify-lager-db
-   STOCK_SOURCE_DB_PORT=5432
-   STOCK_SOURCE_DB_NAME=lagerdb_shopify
-   STOCK_SOURCE_DB_USER=stock_reader
-   STOCK_SOURCE_DB_PASS=
    STOCK_SOURCE_LOCATION_ID=gid://shopify/Location/123456789
    STOCK_SOURCE_MAX_AGE=300
    ```
 
-   Passwort, Quellhost und tatsaechliche Standort-ID eintragen. Der Standort ist
-   in `shop_locations` der Quelldatenbank hinterlegt. Fuer TLS kann
-   `STOCK_SOURCE_DB_SSLMODE=verify-full` gesetzt werden. Umgebungsvariablen des
-   Prozesses haben Vorrang vor der ausgewaehlten Datei.
-6. Den Woo-Worker der Zielinstanz anhalten und das Schema aktualisieren:
+   Die tatsaechliche Standort-ID steht in `shop_locations` der gemeinsamen
+   Datenbank. `STOCK_SOURCE_DB_*` bleibt fuer diesen Betrieb ungesetzt.
+   Umgebungsvariablen des Dienstes haben Vorrang vor seiner Konfigurationsdatei.
+5. Das Woo-Sync-Schema in derselben Datenbank einrichten und den Dienst pruefen:
 
    ```bash
-   .venv/bin/python woocommerce-sync/woocommerce_sync.py migrate --env /etc/lager-mc/woo-production.env
-   .venv/bin/python woocommerce-sync/woocommerce_sync.py doctor --env /etc/lager-mc/woo-production.env
-   .venv/bin/python woocommerce-sync/woocommerce_sync.py once --env /etc/lager-mc/woo-production.env
-   .venv/bin/python woocommerce-sync/woocommerce_sync.py run --env /etc/lager-mc/woo-production.env
+   .venv/bin/python woocommerce-sync/woocommerce_sync.py migrate --env /etc/lager-mc/woo-mirror.env
+   .venv/bin/python woocommerce-sync/woocommerce_sync.py doctor --env /etc/lager-mc/woo-mirror.env
+   .venv/bin/python woocommerce-sync/woocommerce_sync.py once --env /etc/lager-mc/woo-mirror.env
+   .venv/bin/python woocommerce-sync/woocommerce_sync.py run --env /etc/lager-mc/woo-mirror.env
    ```
 
-   Fuer den Dauerbetrieb diesen `run`-Aufruf als eigenen Dienst eintragen.
-   Die vorhandene Servicevorlage kann mit eigenem Dienstnamen und diesem
-   `--env`-Pfad verwendet werden.
+   Der `run`-Aufruf kann als eigener Dienst laufen. Der Shopify-Sync arbeitet
+   waehrenddessen mit seiner vorhandenen Konfiguration weiter. Eine Lager-MC-
+   Oberflaeche genuegt; die Hintergrunddienste laufen auch bei geschlossener TUI.
 
-## Mengen und Schutzpruefungen
+## Artikel und Mengen
 
-Verkaufbar ist `max(0, menge - committed - unavailable)` aus
-`item_location_inventory` am Quellstandort. `reserved` wird durch `unavailable`
-beruecksichtigt und deshalb einmal abgezogen. Die Zuordnung erfolgt ueber
-`display_sku`; shopinterne Kennungen werden getrennt gehalten.
+Die Zuordnung erfolgt anhand eindeutiger, exakt gleicher SKUs. Shopify- und
+Woo-Kennungen werden getrennt gespeichert. Woo-Snapshots ergaenzen die
+Shopzuordnung; Artikeltexte, Lagerplaetze und physische Bestaende stammen im
+Spiegelbetrieb aus dem fuehrenden Shopify-/Lager-MC-Ablauf. Neue Woo-Produkte
+mit fehlender Zuordnung erscheinen im Spiegelbericht.
 
-Die Quelle wird in einer konsistenten, schreibgeschuetzten Transaktion gelesen.
-Der letzte erfolgreich abgeschlossene Shopify-Sync muss hoechstens
-`STOCK_SOURCE_MAX_AGE` Sekunden zurueckliegen und den Status `ok` haben.
-Bei einem laufenden oder fehlgeschlagenen Quellabgleich wartet die Uebertragung.
-Bereits uebermittelte Spiegelauftraege haben dieselbe zeitliche Gueltigkeitsgrenze;
-WordPress weist abgelaufene Auftraege ab. Beide Rechner benoetigen korrekte Uhrzeiten.
+Die Zielmenge ist `max(0, menge - committed - unavailable)` am ausgewaehlten
+Shopify-Standort. `reserved` ist durch `unavailable` beruecksichtigt. Der letzte
+erfolgreich abgeschlossene Shopify-Sync muss den Status `ok` haben und hoechstens
+`STOCK_SOURCE_MAX_AGE` Sekunden zurueckliegen. Waehrend eines laufenden,
+fehlgeschlagenen oder veralteten Quellabgleichs wartet der Spiegel.
 
-Vor ausgehenden Mengen werden die Woo-Ereignisse abgearbeitet. Schreibauftraege
-pruefen den erwarteten Woo-Bestand; Checkout-Reservierungen sperren die Spiegelung
-des betroffenen Artikels. Nach einem Konflikt wird mit einem frischen Quellstand
-und dem eingelesenen Woo-Bestand erneut abgeglichen. Bestandsauftraege werden
-dauerhaft gespeichert und nach Unterbrechungen fortgesetzt.
+Vor ausgehenden Mengen verarbeitet der Woo-Sync seine eingehenden Ereignisse.
+Jeder Schreibauftrag prueft den erwarteten Woo-Bestand und seine zeitliche
+Gueltigkeit. Fehlende oder doppelte SKUs, externe Bestandsfuehrung, fehlende
+Standortmengen und nicht unterstuetzte Woo-Bestandsmodelle erscheinen als
+Zuordnungsprobleme. Gueltige Artikel werden weiter gespiegelt.
 
-Fehlende oder doppelte SKUs, fehlende Standortbestaende, extern gefuehrte Artikel,
-abweichende Bestandsmodelle und Woo-Auftragsbindungen erscheinen im Spiegelbericht.
-Bestehende Zielmengen bleiben bei solchen Zuordnungsfehlern erhalten. Gueltige
-Zuordnungen werden weiter verarbeitet. Mengen weiterer Quellstandorte bleiben
-getrennt. Fuer externe Artikel ist vor dem Wechsel deren eigene Bestandsfuehrung
-zu klaeren.
+Die normale Mengen- und Artikelpflege in Lager-MC bleibt waehrenddessen auf
+Shopify gerichtet. Loeschungen im Woo-Zielshop entfernen dessen zusaetzliche
+Zuordnung und erhalten den zentralen Lagerartikel. Die Loescherkennung des
+fuehrenden Shops bleibt unter `Ansicht → Im Shop geloeschte Produkte` verfuegbar.
 
-Nach Aktivierung ist die Ziel-Lagerdatenbank fuer lokale Mengen-, Shopprodukt-
-und Versandauftraege gesperrt. Die Sperre liegt in der Datenbank und gilt auch
-fuer aeltere Arbeitsplaetze. Lagerplatzpflege und lesende Ansichten bleiben
-verfuegbar. Vor Aktivierung muessen lokale Aenderungen und Schreibwarteschlangen
-abgearbeitet sein. Die Ziel-Lagerdatenbank zeigt waehrend der Spiegelung die
-Woo-Verkaufsmenge; die physische Menge und Shopify-Bindungen stehen in DB 1.
+## Bestellungen im Spiegelbetrieb
 
-Auftraege und Kunden verbleiben bei ihrem jeweiligen Shop. Der normale
-Woo-Import liest Woo-Auftraege ausschliesslich in dessen Lagerdatenbank.
-Der Zugriff auf die Shopify-Quelle liest Produktidentitaet, Standort, Bestand
-und Syncstatus. Neue Woo-Auftraege mit Bestandsbindungen blockieren die
-betroffenen Spiegelartikel und die Freigabe des gesamten Uebergangs.
+Die Auftragsuebersicht zeigt beide Herkuenfte in derselben Oberflaeche:
+`[S]` fuer Shopify, `[W]` fuer WooCommerce und `[L]` fuer lokale Auftraege.
+Woo-Bestellungen aus dem Spiegelbetrieb erhalten `[W:T]` und den Hinweis
+`Woo-Testbestellung: ohne Lagerbuchung`. Ihre Positionen zeigen die zugeordneten
+Lagerartikel und Lagerplaetze. Auch nach der Umschaltung behalten diese
+Bestellungen ihre Testkennzeichnung.
+
+Woo-Testbestellungen werden ausschliesslich in die gemeinsame Lagerdatenbank
+eingelesen. Der Shopify-Sync verarbeitet seine eigenen Versandauftraege.
+Testbestellungen beeinflussen die realen Lagerbestaende und Shopify-Auftraege
+nicht. Fuer Versandtests stehen Test- und freie Labels zur Verfuegung;
+Versandrueckmeldungen fuer diese Auftraege sind auf Datenbankebene gesperrt.
+
+Ein Woo-Checkout kann im Woo-Shop selbst Bestand reduzieren oder reservieren.
+Der Spiegel meldet solche Bindungen fuer die betroffenen Artikel und pausiert
+deren Mengenuebertragung. Nach Storno und Freigabe des Woo-Bestands wird der
+Abgleich fortgesetzt. Der neue Woo-Shop bleibt bis zur Umschaltung fuer den
+regulaeren Verkauf geschlossen.
 
 ## Status
 
-Die Lager-MC-Statuszeile zeigt `Bestandsspiegel`; Zuordnungsprobleme erhalten
-zusaetzlich `ERR`. `Extras → Sync-Status` zeigt Status und Fehlermeldung.
-`doctor` liefert den vollstaendigen Spiegelbericht unter `stock_mirror`.
-In PostgreSQL stehen Quelle, Standort, letzter Abgleich und Probleme in
-`woocommerce_stock_mirror`. Offene Mengenauftraege stehen mit `origin='mirror'`
-in `woocommerce_sync_commands`.
+`Extras → Sync-Status` zeigt die Statusdaten beider Sync-Dienste.
+Der Woo-Sync verwendet `stock-mirror`, bei Zuordnungsproblemen `mirror-blocked`.
+`doctor` liefert den Bericht unter `stock_mirror` mit Zeitpunkt, Unterschieden,
+offenen Schreibauftraegen und Problemen. Die Daten stehen in
+`woocommerce_stock_mirror`; Woo-Auftraege stehen in `woocommerce_sync_commands`.
 
-## Umschaltung
+## Umschaltung auf WooCommerce
 
-1. Shopify-Verkaeufe stoppen und den letzten Shopify-Sync erfolgreich abschliessen.
-   Quelle und Ziel waehrend des Abschlusses unveraendert halten.
-2. Den Woo-Spiegeldienst anhalten. Mit dessen bisheriger Konfiguration
-   `once` ausfuehren, bis WordPress alle Mengenauftraege verarbeitet hat.
-3. Den Abschluss starten:
+1. Shopify-Verkaeufe stoppen. Offene Shopify- und lokale Lagerauftraege,
+   Reservierungen und ausstehende Lageraenderungen abschliessen. Woo-Testbestellungen
+   stornieren und deren Bestandsfreigabe abwarten. Der letzte Shopify-Sync muss
+   erfolgreich abgeschlossen sein.
+2. Shopify- und Woo-Dienste anhalten. Mit der Woo-Spiegelkonfiguration `once`
+   ausfuehren, bis WordPress alle Mengenauftraege verarbeitet hat. Alle zu
+   uebernehmenden, intern gefuehrten Shopify-Artikel brauchen eine eindeutige
+   Woo-Zuordnung.
+3. Den Abschluss ausfuehren:
 
    ```bash
-   .venv/bin/python woocommerce-sync/woocommerce_sync.py promote --env /etc/lager-mc/woo-production.env
+   .venv/bin/python woocommerce-sync/woocommerce_sync.py promote --env /etc/lager-mc/woo-mirror.env
    ```
 
-   `promote` liest Quelle und Ziel erneut. Die Freigabe erfordert einen frischen
-   Abgleich, passende Mengen, vollstaendige Zuordnung und eine leere
-   Schreibwarteschlange. Bei noch offenen Mengenauftraegen den Abschluss nach
-   Verarbeitung durch WordPress wiederholen.
-4. Nach erfolgreicher Freigabe `WOO_SYNC_MODE=read-write` setzen, den Woo-Dienst
-   starten und den neuen Shop fuer Bestellungen oeffnen. Die Ziel-Lagerdatenbank
-   uebernimmt die Bestandsfuehrung. Der Abschluss verhindert eine erneute
-   Aktivierung der Spiegelung mit derselben Lagerdatenbank.
-
-Offene Shopify-Auftraege bleiben in DB 1. Ihre gebundenen Mengen wurden bei der
-verkaufbaren Anfangsmenge beruecksichtigt. Versand dieser Auftraege wird weiter
-in DB 1 abgewickelt. Freigaben durch Storno, Rueckgaben oder nachtraegliche
-Korrekturen in DB 1 muessen nach dem Wechsel in der fuehrenden Woo-Lagerdatenbank
-abgeglichen werden. Lagerplaetze und weitere physische Bestandsdaten haben einen
-eigenen Uebernahmeprozess.
+   Der Abschluss prueft den frischen Bestandsabgleich, Zuordnungen, Reservierungen
+   und offene Schreibauftraege erneut. Anschliessend wechselt das fuehrende
+   Shopsystem atomar zu WooCommerce. Artikelkennungen, physische Mengen,
+   Lagerplatzangaben und Bestellhistorie bleiben erhalten. Der ausgewaehlte
+   Standortbestand wird dem Woo-Standort zugeordnet. Weitere Standortbestaende
+   bleiben separat erhalten.
+4. `WOO_SYNC_MODE=read-write` setzen. In Lager-MC das Shopsystem auf `woocommerce`
+   und den aktiven Standort auf `WooCommerce` stellen; die Datenbank bleibt dieselbe.
+   Lager-MC neu starten und den Woo-Sync starten. Shopify-Auftraege bleiben lesbar;
+   die Versandrueckmeldung ist auf das fuehrende Shopsystem begrenzt.
+5. Den Woo-Shop fuer Bestellungen oeffnen. Neue Woo-Auftraege werden als regulaere
+   Auftraege verarbeitet. Der Shopify-Sync bleibt angehalten; seine Datenbankpruefung
+   verhindert einen erneuten Bestandsimport nach der Umschaltung.

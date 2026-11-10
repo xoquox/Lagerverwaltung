@@ -11,6 +11,11 @@ kommuniziert mit dem Shop ausschliesslich ueber PostgreSQL. Der WooCommerce-Work
 verwendet eine Datenbankbruecke in WordPress; Einrichtung und Funktionsgrenzen:
 [WooCommerce-Sync](docs/woocommerce-sync.md).
 
+Beim Shopwechsel arbeiten beide Syncs mit einer gemeinsamen Lagerdatenbank und
+einer Lager-MC-Oberflaeche. Der [Bestandsspiegel](docs/woocommerce-bestandsspiegel.md)
+uebertraegt die verkaufbaren Shopify-Mengen an WooCommerce; Woo-Testbestellungen
+erscheinen in derselben Auftragsuebersicht.
+
 Lizenz: [MIT](LICENSE)
 
 ## Kernfunktionen

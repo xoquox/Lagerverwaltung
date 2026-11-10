@@ -133,6 +133,24 @@ Important actions:
 - `Shift+F10` pick list
 - `F11` delivery note
 
+## Shopify and WooCommerce during migration
+
+Both sync services use one warehouse database and one Lager-MC interface during
+shop migration. Shopify remains the primary product and stock source while
+WooCommerce receives sellable quantities.
+
+The order list identifies Shopify with `[S]`, WooCommerce with `[W]` and local
+orders with `[L]`. Woo orders imported during mirroring carry `[W:T]` and the
+detail message `Woo test order: no stock movement`. Their lines show the linked
+warehouse items. Test and free labels are available for shipping previews;
+fulfilment feedback is blocked for test orders.
+
+`Tools → Sync status` shows both services. Setup and cutover are described in
+[Stock mirroring for shop migration](woocommerce-bestandsspiegel.md). Outstanding
+Shopify/local orders and reservations are completed before cutover. Shopify order
+history stays available in the same order view. Woo test orders retain their test
+flag after cutover.
+
 ## Products deleted in the shop
 
 `View → Products deleted in shop` lists removed Shopify and WooCommerce items awaiting review. The item list marks them with `X`; they are also included in the local-item filter. Stock, storage locations, prices and product data remain available for local use.

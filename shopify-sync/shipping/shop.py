@@ -27,5 +27,5 @@ def assert_shop_system(cur, expected):
     if actual != expected:
         raise RuntimeError(
             f"Shopsystem passt nicht zur Datenbank: erwartet {expected}, gespeichert {actual or 'keines'}. "
-            "Fuer den Shopwechsel eine separate Datenbank verwenden; Datenuebernahme separat durchfuehren."
+            "Fuehrendes Shopsystem und Sync-Modus pruefen; die Umschaltung erfolgt mit dem Woo-Sync-Befehl promote."
         )

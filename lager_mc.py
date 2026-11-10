@@ -947,7 +947,7 @@ def _order_is_custom(order):
 
 
 def _order_allows_shop_fulfillment(order):
-    return not _order_is_custom(order)
+    return not _order_is_custom(order) and not order.get("is_test", False)
 
 
 def _active_shop_location_id():
@@ -1054,6 +1054,11 @@ def get_service_runtime_state(service=SHOP_SYNC_SERVICE, max_age_seconds=SERVICE
             (service,),
         )
         row = cur.fetchone()
+        if row is not None and service == 'shopify-sync':
+            cur.execute("SELECT service,version,status,last_seen_at,last_pull_at,last_push_at,last_error FROM service_runtime_state WHERE service='woocommerce-sync'")
+            secondary = cur.fetchone()
+            if secondary:
+                row = dict(row, secondary_sync=secondary)
         _SERVICE_RUNTIME_CACHE["rows"][service] = row
         _SERVICE_RUNTIME_CACHE["loaded_at"] = now
         return row
@@ -1143,6 +1148,8 @@ def format_shop_sync_status_label(row=None, now=None):
         label += " " + t("stock_mirror_label")
     if status in {"error", "mirror-blocked"}:
         label += " ERR"
+    if data.get('secondary_sync'):
+        label += " | Woo " + format_shop_sync_status_label(data['secondary_sync'], now=current)
     return label
 
 
@@ -1454,6 +1461,7 @@ def get_orders(order_filter=None, only_pending=False, fulfillment_filter="all", 
                 so.shipping_phone,
                 so.fulfillment_status,
                 so.payment_status,
+                so.is_test,
                 COALESCE(so.source, (SELECT shop_system FROM shop_configuration WHERE id = 1)) AS source,
                 COALESCE(order_stats.local_internal_qty, 0) AS local_internal_qty,
                 COALESCE(fo_stats.active_location_internal_qty, 0) AS active_location_internal_qty,
@@ -1608,7 +1616,9 @@ def get_order_items(order_id):
         params = [active_location_id, order_id]
         location_filter = ""
         if active_location_id:
-            location_filter = "AND foi.assigned_location_id = %s"
+            location_filter = """AND (foi.assigned_location_id = %s OR EXISTS (
+                SELECT 1 FROM shop_orders o WHERE o.order_id=foi.order_id
+                AND (o.is_test OR o.source <> (SELECT shop_system FROM shop_configuration WHERE id=1))))"""
             params.append(active_location_id)
         cur.execute(
             f"""
@@ -3900,6 +3910,8 @@ def _shipping_runtime_context():
 
 def create_shipping_label(order, weight_kg=None, shipment_reference=None, service_codes=None, carrier=None):
     selected_carrier = effective_shipping_carrier(carrier)
+    if order.get("is_test") and selected_carrier not in {"test", "free"}:
+        raise RuntimeError(t("orders_mirror_shipping_blocked"))
     if weight_kg is None:
         weight_kg, _total_grams = calculate_order_shipping_weight(order)
     runtime = _shipping_carrier_runtime(selected_carrier)
@@ -5100,9 +5112,13 @@ def _common_menu_action(stdscr, action, context):
     elif action == 'removed_products':
         removed_products_dialog(stdscr)
     elif action == 'sync_status':
-        state = get_service_runtime_state(force=True) or {}
         fields = ('status', 'version', 'last_seen_at', 'last_pull_at', 'last_push_at', 'last_error')
-        lines = [f"{t('menu_sync_'+field)}: {state.get(field) or '-'}" for field in fields]
+        lines = []
+        for service in ('shopify-sync', 'woocommerce-sync'):
+            state = get_service_runtime_state(service=service, force=True)
+            if state:
+                lines.append(service)
+                lines.extend(f"{t('menu_sync_'+field)}: {state.get(field) or '-'}" for field in fields)
         menu_info_dialog(stdscr, t('menu_action_sync_status'), lines)
     else:
         return False
@@ -9843,7 +9859,7 @@ def shipping_history_dialog(stdscr, selected_order=None):
             if (chosen.get("carrier") or "").strip().lower() in {"test", "free"}:
                 message_box(stdscr, t("shop_queue_title"), t("test_and_free_no_shop"))
                 continue
-            if (chosen.get("source") or "").strip().lower() == shop_system(SETTINGS):
+            if (chosen.get("source") or "").strip().lower() in {"shopify", "woocommerce"}:
                 message_box(stdscr, t("shop_queue_title"), t("shipment_from_shop"))
                 continue
             if not confirm_box(stdscr, t("shop_confirm_title"), t("shop_send_fulfillment_confirm", track_id=chosen["track_id"])):

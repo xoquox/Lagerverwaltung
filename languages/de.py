@@ -1,6 +1,10 @@
 # German UI strings and country names.
 
 TRANSLATIONS = {
+ 'orders_origin_local': 'Lokal',
+ 'orders_detail_origin': 'Herkunft: {value}',
+ 'orders_mirror_test': 'Woo-Testbestellung: ohne Lagerbuchung',
+ 'orders_mirror_shipping_blocked': 'Woo-Testbestellung: Test- oder freies Label verwenden.',
  'menu_action_removed_products': 'Im Shop geloeschte Produkte',
  'removed_title': 'Im Shop geloeschte Produkte',
  'removed_summary': '{count} Artikel | {selected} markiert | lokal bis zur Entscheidung',

@@ -413,7 +413,7 @@ def find_or_create_shop_fulfillment_job(
         con.close()
 
 
-def claim_shop_fulfillment_jobs(db_factory, *, cursor_factory=None, limit=20):
+def claim_shop_fulfillment_jobs(db_factory, *, cursor_factory=None, limit=20, source=None):
     con = db_factory()
     cur = con.cursor(cursor_factory=cursor_factory) if cursor_factory is not None else con.cursor()
     cur.execute(
@@ -422,6 +422,9 @@ def claim_shop_fulfillment_jobs(db_factory, *, cursor_factory=None, limit=20):
             SELECT id
             FROM {SHOP_FULFILLMENT_JOB_TABLE}
             WHERE status = 'pending'
+              AND (%s::text IS NULL OR EXISTS (
+                  SELECT 1 FROM shop_orders o WHERE o.order_id=shop_fulfillment_jobs.order_id
+                  AND o.source=%s AND NOT o.is_test))
             ORDER BY created_at
             FOR UPDATE SKIP LOCKED
             LIMIT %s
@@ -443,7 +446,7 @@ def claim_shop_fulfillment_jobs(db_factory, *, cursor_factory=None, limit=20):
             j.notify_customer,
             j.attempts
         """,
-        (limit,),
+        (source, source, limit),
     )
     rows = cur.fetchall()
     con.commit()

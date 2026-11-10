@@ -21,11 +21,12 @@ def acquire_lock(pg):
 
 
 def cycle(config, pg, mysql):
-    warehouse, bridge = Warehouse(pg), Bridge(
+    shared = config.shared_database
+    warehouse, bridge = Warehouse(pg, shared=shared), Bridge(
         mysql, config.prefix, config.bridge_max_age
     )
     with pg.cursor() as cur:
-        assert_shop_system(cur, "woocommerce")
+        assert_shop_system(cur, config.warehouse_system)
     mirror = Mirror(warehouse)
     mirror.check_mode(config.mode)
     info = bridge.info()
@@ -52,7 +53,7 @@ def cycle(config, pg, mysql):
     events = bridge.events(config.batch)
     if events:
         bridge.acknowledge(warehouse.import_events(events))
-    if caps.get('catalogue_snapshot') and not bridge.backlog():
+    if caps.get("catalogue_snapshot") and not bridge.backlog():
         warehouse.reconcile_products(bridge.product_ids())
     # Even in read-only mode acknowledge previously executed outbox commands.
     for command in warehouse.commands():
@@ -68,7 +69,9 @@ def cycle(config, pg, mysql):
     report = None
     if config.mode in {"read-write", "stock-mirror"} and not bridge.backlog():
         if config.mode == "stock-mirror":
-            report = mirror.enqueue(config, read_source(config))
+            report = mirror.enqueue(
+                config, read_source(config, pg) if shared else read_source(config)
+            )
             LOG.info("Bestandsspiegel: %s", report)
         else:
             warehouse.enqueue_changes(caps)

@@ -64,9 +64,11 @@ def build_order_list_lines(orders, selected_order_ids, left_width, fit_text, for
     lines = []
     for order in orders:
         mark = "[x]" if order["order_id"] in selected_order_ids else "[ ]"
+        source = {"shopify": "S", "woocommerce": "W", "custom": "L"}.get(order.get("source"), "-")
+        origin = f"[{source}{':T' if order.get('is_test') else ''}]"
         lines.append(
-            f"{mark}{order_open_hint(order)} {fit_text(order['order_name'], 10)} "
-            f"{fit_text(format_address(order), left_width - 19)}"
+            f"{mark}{order_open_hint(order)}{origin} {fit_text(order['order_name'], 10)} "
+            f"{fit_text(format_address(order), max(1, left_width - 19 - len(origin)))}"
         )
     return lines
 
@@ -126,6 +128,10 @@ def build_order_detail_lines(
     created_at = selected_order.get("created_at")
     ordered_at_text = format_datetime(created_at)
     detail_lines.append(fit_text(translate("orders_detail_order", value=selected_order["order_name"]), right_width - 2))
+    origin = {"shopify": "Shopify", "woocommerce": "WooCommerce", "custom": translate("orders_origin_local")}.get(selected_order.get("source"), "-")
+    detail_lines.append(fit_text(translate("orders_detail_origin", value=origin), right_width - 2))
+    if selected_order.get("is_test"):
+        detail_lines.append(fit_text(translate("orders_mirror_test"), right_width - 2))
     detail_lines.append(fit_text(format_address(selected_order), right_width - 2))
     detail_lines.append(fit_text(translate("orders_detail_country", value=country), right_width - 2))
     detail_lines.append(fit_text(translate("orders_detail_email", value=selected_order.get("shipping_email") or "-"), right_width - 2))

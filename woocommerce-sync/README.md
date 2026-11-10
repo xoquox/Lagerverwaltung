@@ -6,8 +6,9 @@ MySQL/MariaDB und mitgelieferter WordPress-Bruecke. Keine Shop-HTTP-Aufrufe.
 Einrichtung, Rechte, Betrieb und Funktionsgrenzen:
 [docs/woocommerce-sync.md](../docs/woocommerce-sync.md).
 
-Der Modus `stock-mirror` uebernimmt verkaufbare Bestaende aus einer separaten
-Shopify-Lagerdatenbank. Einrichtung und Umschaltung:
+Der Modus `stock-mirror` uebernimmt verkaufbare Bestaende aus der gemeinsamen
+Lagerdatenbank. Shopify- und Woo-Sync laufen mit einer Lager-MC-Oberflaeche;
+Woo-Testbestellungen erscheinen mit eigener Herkunft. Einrichtung und Umschaltung:
 [Bestandsspiegel](../docs/woocommerce-bestandsspiegel.md).
 
 ```bash

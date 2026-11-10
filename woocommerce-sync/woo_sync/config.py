@@ -16,6 +16,14 @@ class Config:
     source_location: str = ""
     source_max_age: int = 300
 
+    @property
+    def shared_database(self):
+        return self.mode == "stock-mirror" and self.stock_source is None
+
+    @property
+    def warehouse_system(self):
+        return "shopify" if self.shared_database else "woocommerce"
+
     @classmethod
     def from_env(cls, env=None, *, require_mysql=True):
         env = os.environ if env is None else env
@@ -78,31 +86,43 @@ class Config:
         location = env.get("STOCK_SOURCE_LOCATION_ID", "").strip()
         max_age = int(env.get("STOCK_SOURCE_MAX_AGE", 300))
         if mode == "stock-mirror":
-            required = [
-                key
+            separate_source = any(
+                env.get(key)
                 for key in (
                     "STOCK_SOURCE_DB_HOST",
                     "STOCK_SOURCE_DB_NAME",
                     "STOCK_SOURCE_DB_USER",
-                    "STOCK_SOURCE_LOCATION_ID",
                 )
+            )
+            source_keys = (
+                ("STOCK_SOURCE_DB_HOST", "STOCK_SOURCE_DB_NAME", "STOCK_SOURCE_DB_USER")
+                if separate_source
+                else ()
+            )
+            required = [
+                key
+                for key in (*source_keys, "STOCK_SOURCE_LOCATION_ID")
                 if not env.get(key)
             ]
-            if required or max_age < 60:
+            if required or not location or max_age < 60:
                 raise ValueError(
-                    "Spiegelbetrieb: Quellenzugang und Standort erforderlich; STOCK_SOURCE_MAX_AGE >= 60. Fehlend: "
+                    "Spiegelbetrieb: Standort und vollstaendige Datenbankkonfiguration erforderlich; STOCK_SOURCE_MAX_AGE >= 60. Fehlend: "
                     + ", ".join(required)
                 )
-            source = dict(
-                host=env["STOCK_SOURCE_DB_HOST"],
-                port=int(env.get("STOCK_SOURCE_DB_PORT", 5432)),
-                dbname=env["STOCK_SOURCE_DB_NAME"],
-                user=env["STOCK_SOURCE_DB_USER"],
-                password=env.get("STOCK_SOURCE_DB_PASS", ""),
-                connect_timeout=10,
-                options="-c default_transaction_read_only=on -c statement_timeout=15000",
+            source = (
+                dict(
+                    host=env["STOCK_SOURCE_DB_HOST"],
+                    port=int(env.get("STOCK_SOURCE_DB_PORT", 5432)),
+                    dbname=env["STOCK_SOURCE_DB_NAME"],
+                    user=env["STOCK_SOURCE_DB_USER"],
+                    password=env.get("STOCK_SOURCE_DB_PASS", ""),
+                    connect_timeout=10,
+                    options="-c default_transaction_read_only=on -c statement_timeout=15000",
+                )
+                if separate_source
+                else None
             )
-            if env.get("STOCK_SOURCE_DB_SSLMODE"):
+            if source and env.get("STOCK_SOURCE_DB_SSLMODE"):
                 source["sslmode"] = env["STOCK_SOURCE_DB_SSLMODE"]
         return cls(
             pg,

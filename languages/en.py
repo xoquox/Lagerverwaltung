@@ -1,6 +1,10 @@
 # English UI strings and country names.
 
 TRANSLATIONS = {
+ 'orders_origin_local': 'Local',
+ 'orders_detail_origin': 'Source: {value}',
+ 'orders_mirror_test': 'Woo test order: no stock movement',
+ 'orders_mirror_shipping_blocked': 'Woo test order: use a test or free label.',
  'menu_action_removed_products': 'Products deleted in shop',
  'removed_title': 'Products deleted in shop',
  'removed_summary': '{count} items | {selected} marked | local until reviewed',

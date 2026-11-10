@@ -24,8 +24,12 @@ werden durch dieselben WooCommerce-Objekte bedient.
 
 ## Einrichtung
 
+Fuer den Uebergang mit einem fuehrenden Shopify-Shop gilt die
+[Einrichtung mit gemeinsamer Lagerdatenbank](woocommerce-bestandsspiegel.md).
+Die folgende Einrichtung beschreibt einen ausschliesslichen WooCommerce-Betrieb.
+
 1. Lager-MC fuer `woocommerce` mit einer eigenen, leeren PostgreSQL-Datenbank
-   installieren. Keine bestehende Shopify-Datenbank umetikettieren.
+   installieren.
 2. Die Datenbankbruecke 0.3.0 aus `woocommerce-sync/wordpress/lager-mc-db-bridge/` nach
    `wp-content/plugins/` kopieren und das Plugin in WordPress aktivieren.
    PHP >= 8.1 ist erforderlich. Die Bruecke meldet die Faehigkeiten der
@@ -90,8 +94,10 @@ gezielt neu initialisieren; eine Datenbankkopie uebernimmt auch die UUIDs.
 
 ## Bestandsspiegel beim Shopwechsel
 
-`WOO_SYNC_MODE=stock-mirror` uebernimmt verkaufbare Bestaende aus einer
-separaten Shopify-Lagerdatenbank. `--env` waehlt die Konfiguration einer
+`WOO_SYNC_MODE=stock-mirror` uebernimmt verkaufbare Bestaende aus der
+gemeinsamen Shopify-Lagerdatenbank. Beide Syncs laufen parallel mit einer
+Lager-MC-Oberflaeche. Woo-Auftraege erscheinen waehrenddessen als bestandsneutrale
+Testbestellungen mit eigener Herkunft. `--env` waehlt die Konfiguration einer
 Instanz; `promote` schliesst die Spiegelung vor der Bestandsfuehrung in Woo ab.
 Einrichtung, Zuordnung und Umschaltung:
 [Bestandsspiegel fuer den Shopwechsel](woocommerce-bestandsspiegel.md).
@@ -155,10 +161,10 @@ Die Tabelle beschreibt den Funktionsumfang des Lager-MC-Adapters.
 - Fehler sind in `service_runtime_state`, `woocommerce_sync_commands`,
   Produkt-Syncfehlern bzw. Versandjobs sichtbar. Die Bruecke protokolliert
   unter der Woo-Logger-Quelle `lager-mc-bridge`.
-- Hooks exportieren nach Ende eines WordPress-Requests; ein taeglicher kompletter
-  Export repariert verpasste Updates. Harte Prozessabbrueche koennen insbesondere
-  einen Loesch-Hook verlieren; die erste Version besitzt noch keinen vollstaendigen
-  Abgleich verschwundener IDs. Loeschungen im normalen Woo-Prozess werden exportiert.
+- Hooks exportieren nach Ende eines WordPress-Requests. Ein taeglicher kompletter
+  Katalogabgleich ergaenzt verpasste Updates und Loeschereignisse. Die Tabelle
+  `known_products` enthaelt die beim Vollabgleich vorhandenen Produktkennungen;
+  der Worker erkennt entfernte Artikel nach Abschluss des Katalogabgleichs.
 - Quittierte Ereignisse werden nach sieben Tagen geloescht. Auftragsprotokolle
   bleiben fuer Idempotenz erhalten; Archivierung erfolgt
   mit Abgleich der lokalen Outbox. Datenschutz/Backups gelten fuer beide DBs.

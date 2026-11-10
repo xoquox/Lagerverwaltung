@@ -12,13 +12,17 @@ from .protocol import (
     wc_id,
 )
 from shipping.shop import assert_shop_system
-from shipping.removed_products import ignored_variant_ids, mark_removed, reconcile_snapshot
+from shipping.removed_products import (
+    ignored_variant_ids,
+    mark_removed,
+    reconcile_snapshot,
+)
 
 LOCATION_ID = "wc:location:main"
 
 
-def migrate(cur):
-    assert_shop_system(cur, "woocommerce")
+def migrate(cur, *, shared=False):
+    assert_shop_system(cur, "shopify" if shared else "woocommerce")
     cur.execute("""CREATE TABLE IF NOT EXISTS woocommerce_sync_state (
         id integer PRIMARY KEY CHECK (id=1), client_id text NOT NULL,
         store_id text, updated_at timestamptz NOT NULL DEFAULT NOW())""")
@@ -41,10 +45,11 @@ def migrate(cur):
         order_id text NOT NULL REFERENCES shop_orders(order_id) ON DELETE CASCADE,
         line_id text NOT NULL, product_id bigint, stock_reduced boolean NOT NULL,
         PRIMARY KEY(order_id,line_id))""")
-    cur.execute(
-        "INSERT INTO shop_locations(location_id,name,fulfills_online_orders) VALUES(%s,'WooCommerce',TRUE) ON CONFLICT DO NOTHING",
-        (LOCATION_ID,),
-    )
+    if not shared:
+        cur.execute(
+            "INSERT INTO shop_locations(location_id,name,fulfills_online_orders) VALUES(%s,'WooCommerce',TRUE) ON CONFLICT DO NOTHING",
+            (LOCATION_ID,),
+        )
     cur.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_woo_variant_unique ON items(shop_variant_id) WHERE shop_variant_id LIKE 'wc:variant:%'"
     )
@@ -56,16 +61,52 @@ def migrate(cur):
 class Warehouse:
     def reconcile_products(self, ids):
         with self.con.cursor() as cur:
-            assert_shop_system(cur, 'woocommerce')
-            reconcile_snapshot(cur, 'woocommerce', [wc_id('variant', value) for value in ids])
+            self.assert_database(cur)
+            if self.shared:
+                cur.execute(
+                    "UPDATE woocommerce_sync_entities SET payload=NULL WHERE kind='product' AND NOT (entity_id=ANY(%s::bigint[]))",
+                    (list(ids),),
+                )
+                self.refresh_links(cur)
+            else:
+                reconcile_snapshot(
+                    cur, "woocommerce", [wc_id("variant", value) for value in ids]
+                )
         self.con.commit()
 
-    def __init__(self, connection):
+    def __init__(self, connection, *, shared=False):
         self.con = connection
+        self.shared = shared
+
+    def assert_database(self, cur):
+        assert_shop_system(cur, "shopify" if self.shared else "woocommerce")
+
+    def refresh_links(self, cur):
+        """Match secondary catalogue IDs without changing primary product records."""
+        cur.execute("DELETE FROM shop_item_links WHERE shop_system='woocommerce'")
+        cur.execute(
+            """INSERT INTO shop_item_links(shop_system,variant_id,sku,product_id,inventory_item_id)
+            WITH sources AS (SELECT BTRIM(display_sku) code,MIN(sku) sku,COUNT(*) n
+                FROM items WHERE shop_variant_id IS NOT NULL GROUP BY BTRIM(display_sku)),
+            targets AS (SELECT entity_id,payload,COUNT(*) OVER(PARTITION BY BTRIM(payload->>'sku')) n
+                FROM woocommerce_sync_entities WHERE kind='product' AND payload IS NOT NULL)
+            SELECT 'woocommerce','wc:variant:' || e.entity_id::text,
+                CASE WHEN s.n=1 AND e.n=1 AND BTRIM(e.payload->>'sku')<>'' THEN s.sku END,
+                'wc:product:' || COALESCE(NULLIF(e.payload->>'parent_id','0'),e.entity_id::text),
+                'wc:stock:' || e.entity_id::text
+            FROM targets e LEFT JOIN sources s ON s.code=BTRIM(e.payload->>'sku')"""
+        )
+        for table in ("shop_order_items", "shop_fulfillment_order_items"):
+            cur.execute(
+                f"""UPDATE {table} oi SET sku=l.sku FROM woocommerce_order_lines w
+                JOIN shop_item_links l ON l.shop_system='woocommerce' AND l.variant_id='wc:variant:' || w.product_id::text
+                JOIN shop_orders o ON o.order_id=w.order_id AND o.is_test
+                WHERE oi.order_id=w.order_id AND oi.order_line_item_id=w.line_id AND l.sku IS NOT NULL"""
+            )
 
     def bind(self, store_id):
         with self.con.cursor() as cur:
-            assert_shop_system(cur, "woocommerce")
+            self.assert_database(cur)
             cur.execute("SELECT * FROM woocommerce_sync_state WHERE id=1 FOR UPDATE")
             row = cur.fetchone()
             if not row:
@@ -99,8 +140,9 @@ class Warehouse:
     def import_events(self, events):
         # Validation precedes all writes. Invalid batches remain visible remotely.
         validated = [validate_event(event) for event in events]
+        shared_orders = {}
         with self.con.cursor() as cur:
-            assert_shop_system(cur, "woocommerce")
+            self.assert_database(cur)
             for seq, kind, entity_id, payload in validated:
                 cur.execute(
                     """INSERT INTO woocommerce_sync_entities(kind,entity_id,seq,payload) VALUES(%s,%s,%s,%s::jsonb)
@@ -115,21 +157,33 @@ class Warehouse:
                 )
                 if not cur.fetchone():
                     continue  # Redelivery or a late commit with an older sequence.
+                if self.shared and kind in {"order", "product"}:
+                    if kind == "order":
+                        shared_orders[entity_id] = payload
+                    continue
                 if payload is None:
                     self._delete(cur, kind, entity_id)
-                elif kind == "product":
+                elif kind == "product" and not self.shared:
                     self._product(cur, payload)
                 elif kind == "order":
                     self._order(cur, payload)
-                else:
+                elif kind == "customer":
                     self._customer(cur, wc_id("customer", entity_id), payload)
-            self._inventory(cur)
+            if self.shared:
+                self.refresh_links(cur)
+                for entity_id, payload in shared_orders.items():
+                    if payload is None:
+                        self._delete(cur, "order", entity_id)
+                    else:
+                        self._order(cur, payload)
+            else:
+                self._inventory(cur)
         self.con.commit()
         return [row[0] for row in validated]
 
     def _product(self, cur, p):
         variant = wc_id("variant", p["id"])
-        if variant in ignored_variant_ids(cur, 'woocommerce'):
+        if variant in ignored_variant_ids(cur, "woocommerce"):
             return
         cur.execute("SELECT sku FROM items WHERE shop_variant_id=%s", (variant,))
         old = cur.fetchone()
@@ -220,8 +274,8 @@ class Warehouse:
         cur.execute(
             """INSERT INTO shop_orders(order_id,order_name,created_at,shipping_name,shipping_address1,
                 shipping_address2,shipping_zip,shipping_city,shipping_country,shipping_email,shipping_phone,
-                fulfillment_status,payment_status,source)
-            VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'woocommerce')
+                fulfillment_status,payment_status,source,is_test)
+            VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'woocommerce',%s)
             ON CONFLICT(order_id) DO UPDATE SET order_name=EXCLUDED.order_name,created_at=EXCLUDED.created_at,
                 shipping_name=EXCLUDED.shipping_name,shipping_address1=EXCLUDED.shipping_address1,
                 shipping_address2=EXCLUDED.shipping_address2,shipping_zip=EXCLUDED.shipping_zip,
@@ -243,6 +297,7 @@ class Warehouse:
                 a.get("phone"),
                 p["fulfillment_status"],
                 p["payment_status"],
+                self.shared,
             ),
         )
         cur.execute("DELETE FROM shop_fulfillment_orders WHERE order_id=%s", (oid,))
@@ -259,9 +314,17 @@ class Warehouse:
             variant = (
                 wc_id("variant", line["product_id"]) if line.get("product_id") else None
             )
-            cur.execute("SELECT sku FROM items WHERE shop_variant_id=%s", (variant,))
+            if self.shared:
+                cur.execute(
+                    "SELECT sku FROM shop_item_links WHERE shop_system='woocommerce' AND variant_id=%s",
+                    (variant,),
+                )
+            else:
+                cur.execute(
+                    "SELECT sku FROM items WHERE shop_variant_id=%s", (variant,)
+                )
             product = cur.fetchone()
-            sku = product["sku"] if product else variant
+            sku = (product or {}).get("sku") or variant
             qty, fulfilled = number(line["quantity"]), number(line["fulfilled"])
             cur.execute(
                 "INSERT INTO shop_order_items(order_id,line_index,order_line_item_id,sku,title,quantity,fulfilled_quantity) VALUES(%s,%s,%s,%s,%s,%s,%s)",
@@ -319,7 +382,13 @@ class Warehouse:
 
     def _delete(self, cur, kind, entity_id):
         if kind == "product":
-            mark_removed(cur, 'woocommerce', wc_id("variant", entity_id))
+            if self.shared:
+                cur.execute(
+                    "DELETE FROM shop_item_links WHERE shop_system='woocommerce' AND variant_id=%s",
+                    (wc_id("variant", entity_id),),
+                )
+            else:
+                mark_removed(cur, "woocommerce", wc_id("variant", entity_id))
         elif kind == "customer":
             cur.execute(
                 "DELETE FROM shop_customers WHERE customer_id=%s",
@@ -389,8 +458,8 @@ class Warehouse:
             """SELECT COALESCE(SUM(GREATEST(oi.quantity-oi.fulfilled_quantity,0)),0) AS qty
             FROM woocommerce_order_lines w JOIN shop_order_items oi ON oi.order_id=w.order_id AND oi.order_line_item_id=w.line_id
             JOIN shop_orders o ON o.order_id=w.order_id WHERE w.product_id=%s AND w.stock_reduced
-            AND o.fulfillment_status NOT IN ('fulfilled','cancelled')""",
-            (product_id,),
+            AND o.fulfillment_status NOT IN ('fulfilled','cancelled') AND (NOT o.is_test OR %s)""",
+            (product_id, self.shared),
         )
         return int(cur.fetchone()["qty"])
 
@@ -420,7 +489,12 @@ class Warehouse:
             return cur.fetchall()
 
     def enqueue_changes(self, capabilities):
+        if self.shared:
+            raise RuntimeError(
+                "Im gemeinsamen Spiegelbetrieb sind nur Bestandsauftraege erlaubt."
+            )
         with self.con.cursor() as cur:
+            self.assert_database(cur)
             self._inventory(cur)
             cur.execute(
                 """SELECT i.*,e.payload remote FROM items i LEFT JOIN woocommerce_sync_entities e
@@ -481,7 +555,7 @@ class Warehouse:
                 )
                 self._enqueue(cur, "inventory", row["sku"], row["updated_at"], payload)
             cur.execute(
-                "SELECT * FROM shop_fulfillment_jobs WHERE status='pending' FOR UPDATE SKIP LOCKED"
+                "SELECT j.* FROM shop_fulfillment_jobs j JOIN shop_orders o USING(order_id) WHERE j.status='pending' AND o.source='woocommerce' AND NOT o.is_test FOR UPDATE OF j SKIP LOCKED"
             )
             for row in cur.fetchall():
                 try:
@@ -562,6 +636,12 @@ class Warehouse:
         self.con.commit()
 
     def complete(self, command, result):
+        if self.shared and (
+            command.get("origin") != "mirror" or command["kind"] != "inventory"
+        ):
+            raise RuntimeError(
+                "Gemeinsamer Spiegelbetrieb verarbeitet ausschliesslich Spiegel-Bestandsauftraege."
+            )
         # Do not clear dirty flags until the authoritative post-write snapshot
         # has arrived. Otherwise an old baseline could overwrite a local edit.
         if result["status"] == "done":
@@ -619,7 +699,7 @@ class Warehouse:
                     snapshot = cur.fetchone()
                     if snapshot and snapshot["payload"]:
                         self._product(cur, snapshot["payload"])
-            elif command["kind"] == "inventory":
+            elif command["kind"] == "inventory" and not self.shared:
                 if ok:
                     cur.execute(
                         "UPDATE item_location_inventory SET dirty=FALSE WHERE sku=%s AND location_id=%s AND updated_at=%s",
@@ -631,7 +711,7 @@ class Warehouse:
                         "UPDATE items SET sync_status='shop_error' WHERE sku=%s",
                         (command["entity_id"],),
                     )
-            else:
+            elif command["kind"] == "fulfillment":
                 fid = (result.get("result") or {}).get("fulfillment_id")
                 cur.execute(
                     """UPDATE shop_fulfillment_jobs SET status=%s,shop_fulfillment_id=%s,result_message=%s,

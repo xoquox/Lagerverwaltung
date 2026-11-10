@@ -133,6 +133,24 @@ Wichtige Aktionen:
 - `Shift+F10` Pickliste
 - `F11` Lieferschein
 
+## Shopify und WooCommerce im Uebergang
+
+Beim Shopwechsel verwenden beide Sync-Dienste eine gemeinsame Lagerdatenbank und
+eine Lager-MC-Oberflaeche. Die Artikel- und Mengenpflege bleibt waehrend des
+Spiegelbetriebs auf Shopify gerichtet; WooCommerce erhaelt die verkaufbaren Mengen.
+
+Die Auftragsliste kennzeichnet Shopify mit `[S]`, WooCommerce mit `[W]` und lokale
+Auftraege mit `[L]`. Woo-Testbestellungen im Spiegelbetrieb tragen `[W:T]` und den
+Detailhinweis `Woo-Testbestellung: ohne Lagerbuchung`. Die Positionen zeigen die
+zugeordneten Lagerartikel. Fuer Versandtests stehen Test- und freie Labels zur
+Verfuegung; Versandrueckmeldungen sind bei Testbestellungen gesperrt.
+
+`Extras → Sync-Status` zeigt beide Dienste. Einrichtung, Testablauf und Umschaltung
+stehen unter [Bestandsspiegel fuer den Shopwechsel](woocommerce-bestandsspiegel.md).
+Vor der Umschaltung werden offene Shopify-/Lokalauftraege und Reservierungen
+abgeschlossen. Die Shopify-Bestellhistorie bleibt in derselben Auftragsansicht
+lesbar. Woo-Testbestellungen behalten ihre Kennzeichnung auch nach der Umschaltung.
+
 ## Im Shop geloeschte Produkte
 
 `Ansicht → Im Shop geloeschte Produkte` zeigt entfernte Shopify- und WooCommerce-Artikel mit offener Entscheidung. In der Artikelliste kennzeichnet `X` diese Artikel; sie sind auch im Filter fuer lokale Artikel enthalten. Die Artikelinformationen nennen den offenen Pruefstatus. Bestaende, Lagerplaetze, Preise und weitere Produktdaten bleiben erhalten. Aenderungen werden lokal gespeichert.

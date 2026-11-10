@@ -7,6 +7,7 @@ from shipping.shop import normalize_shop_system
 REQUIRED_TABLE_COLUMNS = {
     "shop_removed_products": {"shop_system", "variant_id", "sku", "name", "display_sku", "detected_at", "decision", "decided_at"},
     "shop_configuration": {"id", "shop_system"},
+    "shop_item_links": {"shop_system", "variant_id", "sku", "product_id", "inventory_item_id"},
     "shipping_labels": {
         "id", "carrier", "order_id", "order_name", "shipment_reference", "track_id",
         "parcel_number", "weight_kg", "status", "label_path", "last_error", "source",
@@ -51,6 +52,7 @@ REQUIRED_TABLE_COLUMNS = {
         "updated_at",
     },
     "shop_orders": {
+        "is_test",
         "order_id",
         "order_name",
         "created_at",
@@ -381,10 +383,13 @@ def apply_app_schema(cur, shop_system="shopify"):
     cur.execute("ALTER TABLE shop_orders ADD COLUMN IF NOT EXISTS payment_status text")
     cur.execute("ALTER TABLE shop_orders ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT %s", (shop_system,))
     cur.execute("ALTER TABLE shop_orders ALTER COLUMN source DROP DEFAULT")
+    cur.execute("ALTER TABLE shop_orders ADD COLUMN IF NOT EXISTS is_test boolean NOT NULL DEFAULT FALSE")
+    cur.execute("DROP INDEX IF EXISTS idx_shop_orders_name")
+    cur.execute("DROP INDEX IF EXISTS idx_shopify_orders_name")
     cur.execute(
         """
         CREATE UNIQUE INDEX IF NOT EXISTS idx_shop_orders_name
-        ON shop_orders(order_name)
+        ON shop_orders(source, order_name)
         """
     )
     cur.execute(
@@ -611,6 +616,12 @@ def apply_app_schema(cur, shop_system="shopify"):
         ON item_location_inventory(location_id)
         """
     )
+    cur.execute("""CREATE TABLE IF NOT EXISTS shop_item_links (
+        shop_system text NOT NULL CHECK(shop_system IN ('shopify','woocommerce')),
+        variant_id text NOT NULL, sku text REFERENCES items(sku) ON UPDATE CASCADE ON DELETE SET NULL,
+        product_id text, inventory_item_id text,
+        PRIMARY KEY(shop_system,variant_id))""")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_shop_item_links_sku ON shop_item_links(sku)")
     cur.execute("""CREATE TABLE IF NOT EXISTS shop_removed_products (
         shop_system text NOT NULL CHECK (shop_system IN ('shopify','woocommerce')),
         variant_id text NOT NULL,
@@ -621,6 +632,18 @@ def apply_app_schema(cur, shop_system="shopify"):
         decided_at timestamptz,
         PRIMARY KEY(shop_system,variant_id))""")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_removed_pending_sku ON shop_removed_products(sku) WHERE decision='pending'")
+    cur.execute("""CREATE OR REPLACE FUNCTION shop_order_write_guard() RETURNS trigger AS $$
+    BEGIN
+        IF EXISTS(SELECT 1 FROM shop_orders o WHERE o.order_id=NEW.order_id AND
+            (o.is_test OR (o.source IN ('shopify','woocommerce') AND o.source <>
+                (SELECT shop_system FROM shop_configuration WHERE id=1)))) THEN
+            RAISE EXCEPTION 'Auftrag ist ein Test oder stammt aus dem abgeloesten Shop: Versandrueckmeldung gesperrt.';
+        END IF;
+        RETURN NEW;
+    END; $$ LANGUAGE plpgsql""")
+    cur.execute("DROP TRIGGER IF EXISTS shop_order_write_guard ON shop_fulfillment_jobs")
+    cur.execute("""CREATE TRIGGER shop_order_write_guard BEFORE INSERT OR UPDATE ON shop_fulfillment_jobs
+        FOR EACH ROW WHEN (NEW.status IN ('pending','processing')) EXECUTE FUNCTION shop_order_write_guard()""")
 
 
 def collect_schema_issues(cur):
