@@ -75,7 +75,17 @@ fehlgeschlagenen oder veralteten Quellabgleichs wartet der Spiegel.
 
 Vor ausgehenden Mengen verarbeitet der Woo-Sync seine eingehenden Ereignisse.
 Jeder Schreibauftrag prueft den erwarteten Woo-Bestand und seine zeitliche
-Gueltigkeit. Fehlende oder doppelte SKUs, externe Bestandsfuehrung, fehlende
+Gueltigkeit. Die Warteschlange wird auf hoechstens 20 offene Spiegelauftraege
+aufgefuellt; die WordPress-Bruecke verarbeitet bis zu 20 Auftraege pro Cronlauf.
+Bei `STOCK_SOURCE_MAX_AGE=300` werden neue Mengenauftraege mit mindestens
+120 Sekunden Restgueltigkeit eingereiht. Andernfalls wartet die Einreihung auf
+einen frischeren Shopify-Abgleich. Artikel ohne bisherigen Versuch und danach
+die Artikel mit den aeltesten Versuchen werden zuerst verarbeitet. Bereits
+eingereihte Auftraege behalten ihre urspruengliche Ablaufzeit. Abgelaufene
+Auftraege werden als Fehler protokolliert und mit einem frischen Quellstand
+neu berechnet.
+
+Fehlende oder doppelte SKUs, externe Bestandsfuehrung, fehlende
 Standortmengen und nicht unterstuetzte Woo-Bestandsmodelle erscheinen als
 Zuordnungsprobleme. Gueltige Artikel werden weiter gespiegelt.
 

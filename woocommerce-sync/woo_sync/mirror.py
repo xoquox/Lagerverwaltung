@@ -4,6 +4,10 @@ from collections import Counter
 from .protocol import json_text, number
 from shipping.shop import assert_shop_system
 
+# One WordPress cron batch; larger backlogs outlive the source snapshot.
+MIRROR_PENDING_LIMIT = 20
+MIRROR_MIN_VALIDITY_SECONDS = 120
+
 
 def migrate(cur):
     cur.execute("""CREATE TABLE IF NOT EXISTS woocommerce_stock_mirror (
@@ -230,15 +234,40 @@ class Mirror:
                     dict(error="Zielshop enthaelt noch keine importierten Produkte")
                 )
             cur.execute(
+                """SELECT entity_id, MAX(created_at) last_attempt,
+                COUNT(*) FILTER (WHERE status IN ('pending','submitted')) pending
+                FROM woocommerce_sync_commands WHERE origin='mirror' GROUP BY entity_id"""
+            )
+            history = cur.fetchall()
+            pending_count = sum(row["pending"] for row in history)
+            open_entities = {row["entity_id"] for row in history if row["pending"]}
+            attempts = {row["entity_id"]: row["last_attempt"] for row in history}
+            candidates = [
+                change for change in changes if change["entity_id"] not in open_entities
+            ]
+            # Unattempted/oldest items first: a failing item must not starve the catalogue.
+            candidates.sort(
+                key=lambda change: (
+                    change["entity_id"] in attempts,
+                    attempts.get(change["entity_id"]),
+                    change["entity_id"],
+                )
+            )
+            expires_at = int(snapshot["pull_at"].timestamp()) + config.source_max_age
+            cur.execute("SELECT clock_timestamp() queue_time")
+            remaining = expires_at - cur.fetchone()["queue_time"].timestamp()
+            slots = max(0, MIRROR_PENDING_LIMIT - pending_count)
+            if remaining < min(MIRROR_MIN_VALIDITY_SECONDS, config.source_max_age / 2):
+                slots = 0
+            cur.execute(
                 """UPDATE woocommerce_stock_mirror SET enabled=TRUE,source_id=%s,location_id=%s,
                 checked_at=clock_timestamp(),source_pull_at=%s WHERE id=1""",
                 (snapshot["identity"], config.source_location, snapshot["pull_at"]),
             )
-            for change in changes:
+            for change in candidates[:slots]:
                 change["payload"].update(
                     mirror=True,
-                    expires_at=int(snapshot["pull_at"].timestamp())
-                    + config.source_max_age,
+                    expires_at=expires_at,
                 )
                 # A new revision allows retry after a CAS conflict using a freshly imported stock.
                 cur.execute("SELECT clock_timestamp() revision")

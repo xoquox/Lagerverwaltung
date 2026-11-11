@@ -88,6 +88,137 @@ class SharedShopDatabaseTests(unittest.TestCase):
         self.w.import_events([product(seq=seq, stock=stock, held=0)])
         self.w.complete(command, dict(status="done", result=dict(event_seq=seq)))
 
+    def catalogue(self, count=45):
+        events = [product(stock=0, held=0)]
+        with self.con.cursor() as cur:
+            for index in range(1, count):
+                sku, remote = f"queue-{index:03d}", 10000 + index
+                cur.execute(
+                    "INSERT INTO items(sku,display_sku,name,shop_variant_id) VALUES(%s,%s,'Queue fixture',%s)",
+                    (sku, sku, f"source-{index}"),
+                )
+                cur.execute(
+                    "INSERT INTO item_location_inventory(sku,location_id,menge,committed,unavailable) VALUES(%s,%s,12,3,2)",
+                    (sku, self.location),
+                )
+                event = product(seq=index + 1, id=remote, sku=sku, stock=0, held=0)
+                event["entity_id"] = remote
+                events.append(event)
+        self.con.commit()
+        self.w.import_events(events)
+
+    def test_mirror_only_queues_one_wordpress_batch_at_a_time(self):
+        self.catalogue()
+        report = self.enqueue()
+        self.assertEqual(report["differences"], 45)
+        self.assertEqual(report["pending"], 20)
+        self.enqueue()
+        self.assertEqual(len(self.w.commands()), 20)
+
+    def test_large_catalogue_finishes_in_batches_without_duplicate_updates(self):
+        self.catalogue()
+        self.enqueue()
+        seq = 100
+        for remaining in (25, 5, 0):
+            commands = self.w.commands()
+            events = []
+            for command in commands:
+                seq += 1
+                remote = command["payload"]["product_id"]
+                sku = "SKU42" if remote == 42 else f"queue-{remote - 10000:03d}"
+                event = product(seq=seq, id=remote, sku=sku, stock=7, held=0)
+                event["entity_id"] = remote
+                events.append(event)
+            self.w.import_events(events)
+            for command, event in zip(commands, events):
+                self.w.complete(
+                    command, dict(status="done", result=dict(event_seq=event["seq"]))
+                )
+            report = self.enqueue()
+            self.assertEqual(report["differences"], remaining)
+            self.assertEqual(report["pending"], min(20, remaining))
+        self.assertEqual(
+            self.row(
+                "SELECT count(*) n FROM woocommerce_sync_commands WHERE status='done'"
+            )["n"],
+            45,
+        )
+
+    def test_nearly_expired_snapshot_waits_for_fresh_pull(self):
+        self.catalogue()
+        self.edit(
+            "UPDATE service_runtime_state SET last_pull_at=NOW()-INTERVAL '240 seconds'"
+        )
+        report = self.enqueue()
+        self.assertEqual(report["differences"], 45)
+        self.assertEqual(report["pending"], 0)
+        self.edit("UPDATE service_runtime_state SET last_pull_at=NOW()")
+        self.assertEqual(self.enqueue()["pending"], 20)
+
+    def test_expired_legacy_backlog_drains_before_new_batches(self):
+        self.catalogue()
+        # Simulate the already submitted, oversized outbox from an older worker.
+        with self.con.cursor() as cur:
+            for index in range(45):
+                sku = "stable" if index == 0 else f"queue-{index:03d}"
+                remote = 42 if index == 0 else 10000 + index
+                key = self.w._enqueue(
+                    cur,
+                    "inventory",
+                    sku,
+                    None,
+                    dict(
+                        product_id=remote,
+                        stock=7,
+                        expected_stock=0,
+                        mirror=True,
+                        expires_at=1,
+                    ),
+                )
+                cur.execute(
+                    "UPDATE woocommerce_sync_commands SET origin='mirror',status='submitted' WHERE command_id=%s",
+                    (key,),
+                )
+        self.con.commit()
+        old = self.w.commands()
+        self.assertEqual(self.enqueue()["pending"], 45)
+        self.assertEqual(
+            {c["command_id"] for c in self.w.commands()}, {c["command_id"] for c in old}
+        )
+        self.assertTrue(all(c["payload"]["expires_at"] == 1 for c in self.w.commands()))
+        for command in old:
+            self.w.complete(
+                command,
+                dict(
+                    status="failed",
+                    error="Stock mirror snapshot expired; wait for a fresh source sync",
+                ),
+            )
+        self.assertEqual(self.enqueue()["pending"], 20)
+        self.assertTrue(all(c["payload"]["expires_at"] > 1 for c in self.w.commands()))
+
+    def test_repeated_failure_does_not_starve_other_items(self):
+        self.catalogue()
+        self.enqueue()
+        failed = self.w.commands()
+        for command in failed:
+            self.w.complete(command, dict(status="failed", error="Stock conflict"))
+        self.enqueue()
+        self.assertFalse(
+            {c["entity_id"] for c in failed}
+            & {c["entity_id"] for c in self.w.commands()}
+        )
+
+    def test_pending_command_expiry_is_not_extended(self):
+        self.w.import_events([product(stock=0, held=0)])
+        self.enqueue()
+        self.edit(
+            "UPDATE woocommerce_sync_commands SET payload=jsonb_set(payload,'{expires_at}','1'::jsonb)"
+        )
+        self.enqueue()
+        self.assertEqual(len(self.w.commands()), 1)
+        self.assertEqual(self.w.commands()[0]["payload"]["expires_at"], 1)
+
     def test_woo_catalogue_does_not_duplicate_or_overwrite_primary_products_or_stock(
         self,
     ):
