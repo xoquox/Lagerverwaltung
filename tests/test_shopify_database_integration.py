@@ -62,6 +62,90 @@ class ShopifyDatabaseTests(unittest.TestCase):
             cur.execute(sql)
             return cur.fetchone()
 
+    def test_inventory_disconnect_rolls_back_location_and_releases_lock(self):
+        import sys
+
+        worker = self.worker_connection()
+        self.addCleanup(worker.close)
+        failure = ConnectionResetError(104, "Connection reset by peer")
+        with (
+            mock.patch.object(self.sync, "db", return_value=worker),
+            mock.patch.object(
+                self.sync,
+                "get_shop_locations",
+                return_value=[dict(location_id=self.location, name="Uncommitted")],
+            ),
+            mock.patch.object(
+                self.sync, "get_location_inventory_levels", side_effect=failure
+            ),
+        ):
+            try:
+                self.sync.sync_inventory_levels()
+            except ConnectionResetError:
+                retained = sys.exc_info()
+            else:
+                self.fail("Inventory request should fail")
+
+        # Keep the traceback alive, as an exception log record can do.
+        self.assertIs(retained[1], failure)
+        self.assertIsNotNone(retained[2])
+        self.assertTrue(worker.closed)
+        self.assertEqual(self.row("SELECT name FROM shop_locations"), ("Fixture",))
+        with self.con.cursor() as cur:
+            cur.execute("SET LOCAL lock_timeout='1s'")
+            cur.execute("UPDATE shop_locations SET name='Next writer'")
+        self.con.commit()
+        self.assertEqual(self.row("SELECT name FROM shop_locations"), ("Next writer",))
+
+        # The next sync must be able to acquire the same row lock and commit.
+        followup = self.worker_connection()
+        self.addCleanup(followup.close)
+        with (
+            mock.patch.object(self.sync, "db", return_value=followup),
+            mock.patch.object(
+                self.sync,
+                "get_shop_locations",
+                return_value=[dict(location_id=self.location, name="Recovered")],
+            ),
+            mock.patch.object(
+                self.sync,
+                "get_location_inventory_levels",
+                return_value=[
+                    dict(
+                        inventory_item_id="77",
+                        available=7,
+                        committed=2,
+                        reserved=0,
+                        unavailable=1,
+                        on_hand=10,
+                    )
+                ],
+            ),
+        ):
+            self.assertEqual(self.sync.sync_inventory_levels(), 1)
+        self.assertTrue(followup.closed)
+        self.assertEqual(self.row("SELECT name FROM shop_locations"), ("Recovered",))
+        self.assertEqual(
+            self.row("SELECT available,committed,unavailable FROM item_location_inventory"),
+            (7, 2, 1),
+        )
+
+    def test_empty_inventory_import_closes_and_rolls_back(self):
+        worker = self.worker_connection()
+        self.addCleanup(worker.close)
+        with (
+            mock.patch.object(self.sync, "db", return_value=worker),
+            mock.patch.object(
+                self.sync,
+                "get_shop_locations",
+                return_value=[dict(location_id=self.location, name="Empty import")],
+            ),
+            mock.patch.object(self.sync, "get_location_inventory_levels", return_value=[]),
+        ):
+            self.assertEqual(self.sync.sync_inventory_levels(), 0)
+        self.assertTrue(worker.closed)
+        self.assertEqual(self.row("SELECT name FROM shop_locations"), ("Fixture",))
+
     def test_inventory_ack_preserves_change_saved_during_remote_request(self):
         def remote(*args, **kwargs):
             self.update(

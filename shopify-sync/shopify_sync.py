@@ -3,7 +3,7 @@ import time
 import json
 import argparse
 import datetime
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from decimal import Decimal, InvalidOperation
 import logging
 import secrets
@@ -1003,65 +1003,64 @@ def update_service_runtime_state(
     last_error=None,
     clear_error=False,
 ):
-    con = db()
-    cur = con.cursor()
-    cur.execute(
-        """
-        INSERT INTO service_runtime_state (
-            service,
-            version,
-            status,
-            last_seen_at,
-            last_started_at,
-            last_finished_at,
-            last_pull_at,
-            last_push_at,
-            last_error,
-            updated_at
+    with closing(db()) as con:
+        cur = con.cursor()
+        cur.execute(
+            """
+            INSERT INTO service_runtime_state (
+                service,
+                version,
+                status,
+                last_seen_at,
+                last_started_at,
+                last_finished_at,
+                last_pull_at,
+                last_push_at,
+                last_error,
+                updated_at
+            )
+            VALUES (
+                'shopify-sync',
+                %s,
+                COALESCE(%s, 'unknown'),
+                CASE WHEN %s THEN NOW() ELSE NULL END,
+                CASE WHEN %s THEN NOW() ELSE NULL END,
+                CASE WHEN %s THEN NOW() ELSE NULL END,
+                CASE WHEN %s THEN NOW() ELSE NULL END,
+                CASE WHEN %s THEN NOW() ELSE NULL END,
+                %s,
+                NOW()
+            )
+            ON CONFLICT (service) DO UPDATE SET
+                version = COALESCE(EXCLUDED.version, service_runtime_state.version),
+                status = COALESCE(%s, service_runtime_state.status),
+                last_seen_at = COALESCE(EXCLUDED.last_seen_at, service_runtime_state.last_seen_at),
+                last_started_at = COALESCE(EXCLUDED.last_started_at, service_runtime_state.last_started_at),
+                last_finished_at = COALESCE(EXCLUDED.last_finished_at, service_runtime_state.last_finished_at),
+                last_pull_at = COALESCE(EXCLUDED.last_pull_at, service_runtime_state.last_pull_at),
+                last_push_at = COALESCE(EXCLUDED.last_push_at, service_runtime_state.last_push_at),
+                last_error = CASE
+                    WHEN %s THEN NULL
+                    WHEN EXCLUDED.last_error IS NOT NULL THEN EXCLUDED.last_error
+                    ELSE service_runtime_state.last_error
+                END,
+                updated_at = NOW()
+            """,
+            (
+                SYNC_VERSION,
+                status,
+                bool(mark_seen),
+                bool(mark_started),
+                bool(mark_finished),
+                bool(mark_pull),
+                bool(mark_push),
+                (last_error or "")[:1000] if last_error else None,
+                status,
+                bool(clear_error),
+            ),
         )
-        VALUES (
-            'shopify-sync',
-            %s,
-            COALESCE(%s, 'unknown'),
-            CASE WHEN %s THEN NOW() ELSE NULL END,
-            CASE WHEN %s THEN NOW() ELSE NULL END,
-            CASE WHEN %s THEN NOW() ELSE NULL END,
-            CASE WHEN %s THEN NOW() ELSE NULL END,
-            CASE WHEN %s THEN NOW() ELSE NULL END,
-            %s,
-            NOW()
-        )
-        ON CONFLICT (service) DO UPDATE SET
-            version = COALESCE(EXCLUDED.version, service_runtime_state.version),
-            status = COALESCE(%s, service_runtime_state.status),
-            last_seen_at = COALESCE(EXCLUDED.last_seen_at, service_runtime_state.last_seen_at),
-            last_started_at = COALESCE(EXCLUDED.last_started_at, service_runtime_state.last_started_at),
-            last_finished_at = COALESCE(EXCLUDED.last_finished_at, service_runtime_state.last_finished_at),
-            last_pull_at = COALESCE(EXCLUDED.last_pull_at, service_runtime_state.last_pull_at),
-            last_push_at = COALESCE(EXCLUDED.last_push_at, service_runtime_state.last_push_at),
-            last_error = CASE
-                WHEN %s THEN NULL
-                WHEN EXCLUDED.last_error IS NOT NULL THEN EXCLUDED.last_error
-                ELSE service_runtime_state.last_error
-            END,
-            updated_at = NOW()
-        """,
-        (
-            SYNC_VERSION,
-            status,
-            bool(mark_seen),
-            bool(mark_started),
-            bool(mark_finished),
-            bool(mark_pull),
-            bool(mark_push),
-            (last_error or "")[:1000] if last_error else None,
-            status,
-            bool(clear_error),
-        ),
-    )
-    con.commit()
-    cur.close()
-    con.close()
+        con.commit()
+        cur.close()
 
 
 def ensure_runtime_dependencies():
@@ -1090,22 +1089,20 @@ def db():
 
 
 def init_db():
-    con = db()
-    cur = con.cursor()
-    apply_app_schema(cur)
-    con.commit()
-    cur.close()
-    con.close()
+    with closing(db()) as con:
+        cur = con.cursor()
+        apply_app_schema(cur)
+        con.commit()
+        cur.close()
 
 
 def database_schema_issues():
-    con = db()
-    cur = con.cursor()
-    try:
-        return collect_schema_issues(cur)
-    finally:
-        cur.close()
-        con.close()
+    with closing(db()) as con:
+        cur = con.cursor()
+        try:
+            return collect_schema_issues(cur)
+        finally:
+            cur.close()
 
 
 def graphql_request(query, variables=None):
@@ -1328,125 +1325,123 @@ def _mark_product_sync_failed(cur, sku, error_text, revision):
 
 
 def push_product_changes(limit=20):
-    con = db()
-    cur = con.cursor()
-    cur.execute(
-        """
-        SELECT
-            sku,
-            COALESCE(display_sku, sku) AS display_sku,
-            name,
-            barcode,
-            shop_product_id,
-            shop_variant_id,
-            shop_inventory_item_id,
-            shop_product_status,
-            shop_description,
-            shop_price,
-            shop_compare_at_price,
-            shop_unit_cost,
-            shop_weight_grams,
-            shop_product_sync_action,
-            menge,
-            available,
-            updated_at
-        FROM items
-        WHERE COALESCE(shop_product_dirty, FALSE) = TRUE
-        ORDER BY updated_at, sku
-        LIMIT %s
-        """,
-        (int(limit),),
-    )
-    rows = cur.fetchall()
-    if not rows:
-        con.close()
-        return 0
-
-    pushed_count = 0
-    for raw_row in rows:
-        row = {
-            "sku": raw_row[0],
-            "display_sku": raw_row[1],
-            "name": raw_row[2],
-            "barcode": raw_row[3],
-            "shop_product_id": raw_row[4],
-            "shop_variant_id": raw_row[5],
-            "shop_inventory_item_id": raw_row[6],
-            "shop_product_status": raw_row[7],
-            "shop_description": raw_row[8],
-            "shop_price": raw_row[9],
-            "shop_compare_at_price": raw_row[10],
-            "shop_unit_cost": raw_row[11],
-            "shop_weight_grams": raw_row[12],
-            "shop_product_sync_action": raw_row[13],
-            "menge": raw_row[14],
-            "available": raw_row[15],
-            "revision": raw_row[16],
-        }
-        sku = row["sku"]
-        display_sku = row["display_sku"] or sku
-        action = (row.get("shop_product_sync_action") or "").strip().lower()
-        try:
-            if action == "create" or not row.get("shop_product_id"):
-                result = _create_shopify_product(row)
-                if result.get("variant_id"):
-                    result = _update_shopify_product(row, result["product_id"], result["variant_id"])
-            else:
-                result = _update_shopify_product(row, row["shop_product_id"], row["shop_variant_id"])
-        except Exception as exc:
-            _mark_product_sync_failed(cur, sku, str(exc), row["revision"])
-            log_error("Shopify Produkt-Sync Fehler sku=%s error=%s", display_sku, shorten_text(exc))
-            continue
-
+    with closing(db()) as con:
+        cur = con.cursor()
         cur.execute(
             """
-            UPDATE items
-            SET shop_product_id = %s,
-                shop_variant_id = %s,
-                shop_inventory_item_id = %s,
-                shop_product_status = CASE WHEN updated_at = %s THEN %s ELSE shop_product_status END,
-                shop_product_dirty = CASE WHEN updated_at = %s THEN FALSE ELSE shop_product_dirty END,
-                shop_product_sync_action = CASE WHEN updated_at = %s THEN NULL ELSE shop_product_sync_action END,
-                shop_product_sync_error = CASE WHEN updated_at = %s THEN NULL ELSE shop_product_sync_error END,
-                sync_status = CASE WHEN updated_at = %s THEN 'ok' ELSE sync_status END,
-                last_sync = NOW(),
-                updated_at = NOW()
-            WHERE sku = %s
-            """,
-            (
-                result.get("product_id"),
-                result.get("variant_id"),
-                result.get("inventory_item_id"),
-                row["revision"],
-                _normalize_product_status(result.get("status"), fallback=row.get("shop_product_status")),
-                row["revision"],
-                row["revision"],
-                row["revision"],
-                row["revision"],
+            SELECT
                 sku,
-            ),
+                COALESCE(display_sku, sku) AS display_sku,
+                name,
+                barcode,
+                shop_product_id,
+                shop_variant_id,
+                shop_inventory_item_id,
+                shop_product_status,
+                shop_description,
+                shop_price,
+                shop_compare_at_price,
+                shop_unit_cost,
+                shop_weight_grams,
+                shop_product_sync_action,
+                menge,
+                available,
+                updated_at
+            FROM items
+            WHERE COALESCE(shop_product_dirty, FALSE) = TRUE
+            ORDER BY updated_at, sku
+            LIMIT %s
+            """,
+            (int(limit),),
         )
-        if result.get("inventory_item_id"):
-            location_id = _location_gid()
+        rows = cur.fetchall()
+        if not rows:
+            return 0
+
+        pushed_count = 0
+        for raw_row in rows:
+            row = {
+                "sku": raw_row[0],
+                "display_sku": raw_row[1],
+                "name": raw_row[2],
+                "barcode": raw_row[3],
+                "shop_product_id": raw_row[4],
+                "shop_variant_id": raw_row[5],
+                "shop_inventory_item_id": raw_row[6],
+                "shop_product_status": raw_row[7],
+                "shop_description": raw_row[8],
+                "shop_price": raw_row[9],
+                "shop_compare_at_price": raw_row[10],
+                "shop_unit_cost": raw_row[11],
+                "shop_weight_grams": raw_row[12],
+                "shop_product_sync_action": raw_row[13],
+                "menge": raw_row[14],
+                "available": raw_row[15],
+                "revision": raw_row[16],
+            }
+            sku = row["sku"]
+            display_sku = row["display_sku"] or sku
+            action = (row.get("shop_product_sync_action") or "").strip().lower()
+            try:
+                if action == "create" or not row.get("shop_product_id"):
+                    result = _create_shopify_product(row)
+                    if result.get("variant_id"):
+                        result = _update_shopify_product(row, result["product_id"], result["variant_id"])
+                else:
+                    result = _update_shopify_product(row, row["shop_product_id"], row["shop_variant_id"])
+            except Exception as exc:
+                _mark_product_sync_failed(cur, sku, str(exc), row["revision"])
+                log_error("Shopify Produkt-Sync Fehler sku=%s error=%s", display_sku, shorten_text(exc))
+                continue
+
             cur.execute(
                 """
-                INSERT INTO item_location_inventory (
-                    sku, location_id, menge, available, reserved, committed, unavailable, dirty, updated_at
-                )
-                VALUES (%s, %s, %s, %s, 0, 0, 0, TRUE, NOW())
-                ON CONFLICT (sku, location_id)
-                DO UPDATE SET dirty = TRUE,
+                UPDATE items
+                SET shop_product_id = %s,
+                    shop_variant_id = %s,
+                    shop_inventory_item_id = %s,
+                    shop_product_status = CASE WHEN updated_at = %s THEN %s ELSE shop_product_status END,
+                    shop_product_dirty = CASE WHEN updated_at = %s THEN FALSE ELSE shop_product_dirty END,
+                    shop_product_sync_action = CASE WHEN updated_at = %s THEN NULL ELSE shop_product_sync_action END,
+                    shop_product_sync_error = CASE WHEN updated_at = %s THEN NULL ELSE shop_product_sync_error END,
+                    sync_status = CASE WHEN updated_at = %s THEN 'ok' ELSE sync_status END,
+                    last_sync = NOW(),
                     updated_at = NOW()
+                WHERE sku = %s
                 """,
-                (sku, location_id, int(row.get("menge") or 0), int(row.get("available") or row.get("menge") or 0)),
+                (
+                    result.get("product_id"),
+                    result.get("variant_id"),
+                    result.get("inventory_item_id"),
+                    row["revision"],
+                    _normalize_product_status(result.get("status"), fallback=row.get("shop_product_status")),
+                    row["revision"],
+                    row["revision"],
+                    row["revision"],
+                    row["revision"],
+                    sku,
+                ),
             )
-        log_info("Shopify Produkt-Sync sku=%s action=%s", display_sku, action or "update")
-        pushed_count += 1
-        time.sleep(0.5)
+            if result.get("inventory_item_id"):
+                location_id = _location_gid()
+                cur.execute(
+                    """
+                    INSERT INTO item_location_inventory (
+                        sku, location_id, menge, available, reserved, committed, unavailable, dirty, updated_at
+                    )
+                    VALUES (%s, %s, %s, %s, 0, 0, 0, TRUE, NOW())
+                    ON CONFLICT (sku, location_id)
+                    DO UPDATE SET dirty = TRUE,
+                        updated_at = NOW()
+                    """,
+                    (sku, location_id, int(row.get("menge") or 0), int(row.get("available") or row.get("menge") or 0)),
+                )
+            log_info("Shopify Produkt-Sync sku=%s action=%s", display_sku, action or "update")
+            pushed_count += 1
+            time.sleep(0.5)
 
-    con.commit()
-    con.close()
-    return pushed_count
+        con.commit()
+        return pushed_count
 
 
 def _inventory_item_gid(value):
@@ -1753,121 +1748,119 @@ def _refresh_item_totals(cur, skus=None):
 
 def push_inventory_changes():
 
-    con = db()
-    cur = con.cursor()
+    with closing(db()) as con:
+        cur = con.cursor()
 
-    cur.execute(
-        """
-        SELECT
-            ili.sku,
-            COALESCE(i.display_sku, i.sku) AS display_sku,
-            ili.location_id,
-            ili.available,
-            i.shop_inventory_item_id,
-            ili.updated_at
-        FROM item_location_inventory ili
-        JOIN items i ON i.sku = ili.sku
-        WHERE ili.dirty = TRUE
-          AND i.shop_inventory_item_id IS NOT NULL
-        """
-    )
-
-    rows = cur.fetchall()
-
-    if not rows:
-        con.close()
-        return 0
-
-    log_info("Push %s Lageraenderungen zu Shopify", len(rows))
-
-    pushed_count = 0
-    touched_skus = set()
-    for row in rows:
-        sku, display_sku, location_id, available_qty, inventory_item_id, revision = row
-        inventory_item_gid = _inventory_item_gid(inventory_item_id)
-        if not inventory_item_gid:
-            log_error("Shopify Inventory-Sync uebersprungen: fehlende inventory item id fuer sku=%s", display_sku or sku)
-            continue
-        idempotency_key = secrets.token_hex(16)
-        mutation = """
-        mutation InventorySet($input: InventorySetQuantitiesInput!) {
-          inventorySetQuantities(input: $input) @idempotent(key: "%s") {
-            inventoryAdjustmentGroup {
-              createdAt
-            }
-            userErrors {
-              code
-              field
-              message
-            }
-          }
-        }
-        """ % idempotency_key
-        variables = {
-            "input": {
-                "name": "available",
-                "reason": "correction",
-                "referenceDocumentUri": _inventory_reference_document_uri(sku),
-                "quantities": [
-                    {
-                        "inventoryItemId": inventory_item_gid,
-                        "locationId": location_id,
-                        "quantity": int(available_qty),
-                        "changeFromQuantity": None,
-                    }
-                ],
-            }
-        }
-        try:
-            data = graphql_request(mutation, variables)
-        except Exception as exc:
-            log_error("Shopify Fehler sku=%s action=inventorySetQuantities error=%s", display_sku or sku, shorten_text(exc))
-            continue
-
-        payload = (data.get("inventorySetQuantities") or {})
-        user_errors = payload.get("userErrors") or []
-        if user_errors:
-            log_error(
-                "Shopify Fehler sku=%s action=inventorySetQuantities user_errors=%s",
-                display_sku or sku,
-                shorten_text(json.dumps(user_errors, ensure_ascii=False)),
-            )
-            continue
-
-        log_info("Shopify Update sku=%s location=%s available=%s", display_sku or sku, location_id.rsplit('/', 1)[-1], available_qty)
-
-        cur.execute("""
-            UPDATE item_location_inventory
-            SET dirty = FALSE,
-                updated_at = NOW()
-            WHERE sku = %s AND location_id = %s AND updated_at = %s
-        """,
-        (sku, location_id, revision),
-        )
-        touched_skus.add(sku)
-        pushed_count += 1
-
-        time.sleep(0.5)
-
-    if touched_skus:
-        _refresh_item_totals(cur, touched_skus)
         cur.execute(
             """
-            UPDATE items
-            SET sync_status = CASE
-                    WHEN dirty OR COALESCE(shop_product_dirty, FALSE) = TRUE THEN sync_status
-                    ELSE 'pushed'
-                END,
-                last_sync = NOW(),
-                updated_at = NOW()
-            WHERE sku = ANY(%s)
-            """,
-            (list(sorted(touched_skus)),),
+            SELECT
+                ili.sku,
+                COALESCE(i.display_sku, i.sku) AS display_sku,
+                ili.location_id,
+                ili.available,
+                i.shop_inventory_item_id,
+                ili.updated_at
+            FROM item_location_inventory ili
+            JOIN items i ON i.sku = ili.sku
+            WHERE ili.dirty = TRUE
+              AND i.shop_inventory_item_id IS NOT NULL
+            """
         )
 
-    con.commit()
-    con.close()
-    return pushed_count
+        rows = cur.fetchall()
+
+        if not rows:
+            return 0
+
+        log_info("Push %s Lageraenderungen zu Shopify", len(rows))
+
+        pushed_count = 0
+        touched_skus = set()
+        for row in rows:
+            sku, display_sku, location_id, available_qty, inventory_item_id, revision = row
+            inventory_item_gid = _inventory_item_gid(inventory_item_id)
+            if not inventory_item_gid:
+                log_error("Shopify Inventory-Sync uebersprungen: fehlende inventory item id fuer sku=%s", display_sku or sku)
+                continue
+            idempotency_key = secrets.token_hex(16)
+            mutation = """
+            mutation InventorySet($input: InventorySetQuantitiesInput!) {
+              inventorySetQuantities(input: $input) @idempotent(key: "%s") {
+                inventoryAdjustmentGroup {
+                  createdAt
+                }
+                userErrors {
+                  code
+                  field
+                  message
+                }
+              }
+            }
+            """ % idempotency_key
+            variables = {
+                "input": {
+                    "name": "available",
+                    "reason": "correction",
+                    "referenceDocumentUri": _inventory_reference_document_uri(sku),
+                    "quantities": [
+                        {
+                            "inventoryItemId": inventory_item_gid,
+                            "locationId": location_id,
+                            "quantity": int(available_qty),
+                            "changeFromQuantity": None,
+                        }
+                    ],
+                }
+            }
+            try:
+                data = graphql_request(mutation, variables)
+            except Exception as exc:
+                log_error("Shopify Fehler sku=%s action=inventorySetQuantities error=%s", display_sku or sku, shorten_text(exc))
+                continue
+
+            payload = (data.get("inventorySetQuantities") or {})
+            user_errors = payload.get("userErrors") or []
+            if user_errors:
+                log_error(
+                    "Shopify Fehler sku=%s action=inventorySetQuantities user_errors=%s",
+                    display_sku or sku,
+                    shorten_text(json.dumps(user_errors, ensure_ascii=False)),
+                )
+                continue
+
+            log_info("Shopify Update sku=%s location=%s available=%s", display_sku or sku, location_id.rsplit('/', 1)[-1], available_qty)
+
+            cur.execute("""
+                UPDATE item_location_inventory
+                SET dirty = FALSE,
+                    updated_at = NOW()
+                WHERE sku = %s AND location_id = %s AND updated_at = %s
+            """,
+            (sku, location_id, revision),
+            )
+            touched_skus.add(sku)
+            pushed_count += 1
+
+            time.sleep(0.5)
+
+        if touched_skus:
+            _refresh_item_totals(cur, touched_skus)
+            cur.execute(
+                """
+                UPDATE items
+                SET sync_status = CASE
+                        WHEN dirty OR COALESCE(shop_product_dirty, FALSE) = TRUE THEN sync_status
+                        ELSE 'pushed'
+                    END,
+                    last_sync = NOW(),
+                    updated_at = NOW()
+                WHERE sku = ANY(%s)
+                """,
+                (list(sorted(touched_skus)),),
+            )
+
+        con.commit()
+        return pushed_count
 
 
 def sync_inventory_levels():
@@ -1876,155 +1869,153 @@ def sync_inventory_levels():
         log_warning("Keine Shopify-Locations geladen")
         return 0
 
-    con = db()
-    cur = con.cursor()
-    synced_rows = 0
-    touched_skus = set()
+    with closing(db()) as con:
+        cur = con.cursor()
+        synced_rows = 0
+        touched_skus = set()
 
-    for location in locations:
-        location_id = location["location_id"]
+        for location in locations:
+            location_id = location["location_id"]
+            cur.execute(
+                """
+                INSERT INTO shop_locations(location_id, name, fulfills_online_orders, is_active, updated_at)
+                VALUES (%s, %s, %s, %s, NOW())
+                ON CONFLICT (location_id)
+                DO UPDATE SET
+                    name = EXCLUDED.name,
+                    fulfills_online_orders = EXCLUDED.fulfills_online_orders,
+                    is_active = EXCLUDED.is_active,
+                    updated_at = NOW()
+                """,
+                (
+                    location_id,
+                    location.get("name") or "",
+                    bool(location.get("fulfills_online_orders")),
+                    bool(location.get("is_active", True)),
+                ),
+            )
+            for entry in get_location_inventory_levels(location_id):
+                inventory_item_id = entry["inventory_item_id"]
+                if not inventory_item_id:
+                    continue
+                available = entry["available"]
+                committed = entry["committed"]
+                reserved = entry["reserved"]
+                unavailable = entry["unavailable"]
+                on_hand = entry["on_hand"]
+
+                if on_hand is None:
+                    on_hand = available + committed + unavailable
+
+                cur.execute(
+                    """
+                    INSERT INTO item_location_inventory (
+                        sku,
+                        location_id,
+                        menge,
+                        available,
+                        reserved,
+                        committed,
+                        unavailable,
+                        updated_at
+                    )
+                    SELECT
+                        items.sku,
+                        %s,
+                        %s,
+                        %s,
+                        %s,
+                        %s,
+                        %s,
+                        NOW()
+                    FROM items
+                    WHERE items.shop_inventory_item_id = %s
+                    ON CONFLICT (sku, location_id) DO NOTHING
+                    """,
+                    (
+                        location_id,
+                        on_hand,
+                        available,
+                        reserved,
+                        committed,
+                        unavailable,
+                        inventory_item_id,
+                    ),
+                )
+
+                cur.execute(
+                    """
+                    UPDATE item_location_inventory AS ili
+                    SET menge = CASE
+                            WHEN ili.dirty = TRUE THEN ili.menge
+                            ELSE %s
+                        END,
+                        available = CASE
+                            WHEN ili.dirty = TRUE THEN GREATEST(ili.menge - %s - %s, 0)
+                            ELSE %s
+                        END,
+                        committed = %s,
+                        reserved = %s,
+                        unavailable = %s,
+                        updated_at = NOW(),
+                        dirty = CASE
+                            WHEN ili.dirty = TRUE AND GREATEST(ili.menge - %s - %s, 0) = %s THEN FALSE
+                            ELSE ili.dirty
+                        END
+                    FROM items
+                    WHERE items.shop_inventory_item_id = %s
+                      AND ili.sku = items.sku
+                      AND ili.location_id = %s
+                    """,
+                    (
+                        on_hand,
+                        unavailable,
+                        committed,
+                        available,
+                        committed,
+                        reserved,
+                        unavailable,
+                        unavailable,
+                        committed,
+                        available,
+                        inventory_item_id,
+                        location_id,
+                    ),
+                )
+
+                cur.execute(
+                    """
+                    SELECT sku
+                    FROM items
+                    WHERE shop_inventory_item_id = %s
+                    """,
+                    (inventory_item_id,),
+                )
+                touched_skus.update(row[0] for row in cur.fetchall())
+                synced_rows += 1
+
+        if not synced_rows:
+            log_warning("Keine Inventory-Levels von Shopify geladen")
+            return 0
+
+        _refresh_item_totals(cur, touched_skus)
         cur.execute(
             """
-            INSERT INTO shop_locations(location_id, name, fulfills_online_orders, is_active, updated_at)
-            VALUES (%s, %s, %s, %s, NOW())
-            ON CONFLICT (location_id)
-            DO UPDATE SET
-                name = EXCLUDED.name,
-                fulfills_online_orders = EXCLUDED.fulfills_online_orders,
-                is_active = EXCLUDED.is_active,
+            UPDATE items
+            SET sync_status = CASE
+                    WHEN COALESCE(shop_product_dirty, FALSE) = TRUE THEN sync_status
+                    ELSE 'ok'
+                END,
+                last_sync = NOW(),
                 updated_at = NOW()
+            WHERE sku = ANY(%s)
             """,
-            (
-                location_id,
-                location.get("name") or "",
-                bool(location.get("fulfills_online_orders")),
-                bool(location.get("is_active", True)),
-            ),
+            (list(sorted(touched_skus)),),
         )
-        for entry in get_location_inventory_levels(location_id):
-            inventory_item_id = entry["inventory_item_id"]
-            if not inventory_item_id:
-                continue
-            available = entry["available"]
-            committed = entry["committed"]
-            reserved = entry["reserved"]
-            unavailable = entry["unavailable"]
-            on_hand = entry["on_hand"]
 
-            if on_hand is None:
-                on_hand = available + committed + unavailable
-
-            cur.execute(
-                """
-                INSERT INTO item_location_inventory (
-                    sku,
-                    location_id,
-                    menge,
-                    available,
-                    reserved,
-                    committed,
-                    unavailable,
-                    updated_at
-                )
-                SELECT
-                    items.sku,
-                    %s,
-                    %s,
-                    %s,
-                    %s,
-                    %s,
-                    %s,
-                    NOW()
-                FROM items
-                WHERE items.shop_inventory_item_id = %s
-                ON CONFLICT (sku, location_id) DO NOTHING
-                """,
-                (
-                    location_id,
-                    on_hand,
-                    available,
-                    reserved,
-                    committed,
-                    unavailable,
-                    inventory_item_id,
-                ),
-            )
-
-            cur.execute(
-                """
-                UPDATE item_location_inventory AS ili
-                SET menge = CASE
-                        WHEN ili.dirty = TRUE THEN ili.menge
-                        ELSE %s
-                    END,
-                    available = CASE
-                        WHEN ili.dirty = TRUE THEN GREATEST(ili.menge - %s - %s, 0)
-                        ELSE %s
-                    END,
-                    committed = %s,
-                    reserved = %s,
-                    unavailable = %s,
-                    updated_at = NOW(),
-                    dirty = CASE
-                        WHEN ili.dirty = TRUE AND GREATEST(ili.menge - %s - %s, 0) = %s THEN FALSE
-                        ELSE ili.dirty
-                    END
-                FROM items
-                WHERE items.shop_inventory_item_id = %s
-                  AND ili.sku = items.sku
-                  AND ili.location_id = %s
-                """,
-                (
-                    on_hand,
-                    unavailable,
-                    committed,
-                    available,
-                    committed,
-                    reserved,
-                    unavailable,
-                    unavailable,
-                    committed,
-                    available,
-                    inventory_item_id,
-                    location_id,
-                ),
-            )
-
-            cur.execute(
-                """
-                SELECT sku
-                FROM items
-                WHERE shop_inventory_item_id = %s
-                """,
-                (inventory_item_id,),
-            )
-            touched_skus.update(row[0] for row in cur.fetchall())
-            synced_rows += 1
-
-    if not synced_rows:
-        con.close()
-        log_warning("Keine Inventory-Levels von Shopify geladen")
-        return 0
-
-    _refresh_item_totals(cur, touched_skus)
-    cur.execute(
-        """
-        UPDATE items
-        SET sync_status = CASE
-                WHEN COALESCE(shop_product_dirty, FALSE) = TRUE THEN sync_status
-                ELSE 'ok'
-            END,
-            last_sync = NOW(),
-            updated_at = NOW()
-        WHERE sku = ANY(%s)
-        """,
-        (list(sorted(touched_skus)),),
-    )
-
-    con.commit()
-    con.close()
-    log_info("Inventory-Levels synchronisiert: locations=%s levels=%s", len(locations), synced_rows)
-    return synced_rows
+        con.commit()
+        log_info("Inventory-Levels synchronisiert: locations=%s levels=%s", len(locations), synced_rows)
+        return synced_rows
 
 
 def sync_products():
@@ -2340,52 +2331,51 @@ def get_all_customers():
 
 def sync_customers():
     customers = get_all_customers()
-    con = db()
-    cur = con.cursor()
-    cur.execute("DELETE FROM shop_customers WHERE customer_id NOT LIKE 'wc:%'")
+    with closing(db()) as con:
+        cur = con.cursor()
+        cur.execute("DELETE FROM shop_customers WHERE customer_id NOT LIKE 'wc:%'")
 
-    for customer in customers:
-        default_address = customer.get("defaultAddress") or {}
-        cur.execute(
-            """
-            INSERT INTO shop_customers (
-                customer_id,
-                first_name,
-                last_name,
-                display_name,
-                email,
-                phone,
-                default_name,
-                default_address1,
-                default_zip,
-                default_city,
-                default_country,
-                default_phone,
-                updated_at
+        for customer in customers:
+            default_address = customer.get("defaultAddress") or {}
+            cur.execute(
+                """
+                INSERT INTO shop_customers (
+                    customer_id,
+                    first_name,
+                    last_name,
+                    display_name,
+                    email,
+                    phone,
+                    default_name,
+                    default_address1,
+                    default_zip,
+                    default_city,
+                    default_country,
+                    default_phone,
+                    updated_at
+                )
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW())
+                """,
+                (
+                    customer.get("id"),
+                    customer.get("firstName"),
+                    customer.get("lastName"),
+                    customer.get("displayName"),
+                    customer.get("email"),
+                    customer.get("phone"),
+                    default_address.get("name"),
+                    default_address.get("address1"),
+                    default_address.get("zip"),
+                    default_address.get("city"),
+                    default_address.get("country"),
+                    default_address.get("phone"),
+                ),
             )
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW())
-            """,
-            (
-                customer.get("id"),
-                customer.get("firstName"),
-                customer.get("lastName"),
-                customer.get("displayName"),
-                customer.get("email"),
-                customer.get("phone"),
-                default_address.get("name"),
-                default_address.get("address1"),
-                default_address.get("zip"),
-                default_address.get("city"),
-                default_address.get("country"),
-                default_address.get("phone"),
-            ),
-        )
 
-    con.commit()
-    cur.close()
-    con.close()
-    log_info("Kunden synchronisiert: %s", len(customers))
-    return len(customers)
+        con.commit()
+        cur.close()
+        log_info("Kunden synchronisiert: %s", len(customers))
+        return len(customers)
 
 
 def sync_orders():
@@ -2399,186 +2389,185 @@ def sync_orders():
         stats["line_items"],
     )
 
-    con = db()
-    cur = con.cursor()
-    cur.execute(
-        """
-        DELETE FROM shop_fulfillment_order_items foi
-        USING shop_orders so
-        WHERE foi.order_id = so.order_id
-          AND COALESCE(so.source, 'shopify') = 'shopify'
-        """
-    )
-    cur.execute(
-        """
-        DELETE FROM shop_fulfillment_orders fo
-        USING shop_orders so
-        WHERE fo.order_id = so.order_id
-          AND COALESCE(so.source, 'shopify') = 'shopify'
-        """
-    )
-    cur.execute(
-        """
-        DELETE FROM shop_order_items oi
-        USING shop_orders so
-        WHERE oi.order_id = so.order_id
-          AND COALESCE(so.source, 'shopify') = 'shopify'
-        """
-    )
-    cur.execute("DELETE FROM shop_orders WHERE COALESCE(source, 'shopify') = 'shopify'")
-
-    for order in orders:
-        shipping = order.get("shippingAddress") or {}
-
+    with closing(db()) as con:
+        cur = con.cursor()
         cur.execute(
             """
-            INSERT INTO shop_orders (
-                order_id,
-                order_name,
-                created_at,
-                shipping_name,
-                shipping_address1,
-                shipping_address2,
-                shipping_zip,
-                shipping_city,
-                shipping_country,
-                shipping_email,
-                shipping_phone,
-                fulfillment_status,
-                payment_status,
-                source,
-                updated_at
-            )
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'shopify',NOW())
-            """,
-            (
-                order["id"],
-                order["name"],
-                order["createdAt"],
-                shipping.get("name"),
-                shipping.get("address1"),
-                shipping.get("address2"),
-                shipping.get("zip"),
-                shipping.get("city"),
-                shipping.get("country"),
-                order.get("email"),
-                shipping.get("phone"),
-                order.get("displayFulfillmentStatus"),
-                order.get("displayFinancialStatus"),
-            ),
+            DELETE FROM shop_fulfillment_order_items foi
+            USING shop_orders so
+            WHERE foi.order_id = so.order_id
+              AND COALESCE(so.source, 'shopify') = 'shopify'
+            """
         )
+        cur.execute(
+            """
+            DELETE FROM shop_fulfillment_orders fo
+            USING shop_orders so
+            WHERE fo.order_id = so.order_id
+              AND COALESCE(so.source, 'shopify') = 'shopify'
+            """
+        )
+        cur.execute(
+            """
+            DELETE FROM shop_order_items oi
+            USING shop_orders so
+            WHERE oi.order_id = so.order_id
+              AND COALESCE(so.source, 'shopify') = 'shopify'
+            """
+        )
+        cur.execute("DELETE FROM shop_orders WHERE COALESCE(source, 'shopify') = 'shopify'")
 
-        for index, line_item in enumerate(order["lineItems"]["nodes"], start=1):
+        for order in orders:
+            shipping = order.get("shippingAddress") or {}
+
             cur.execute(
                 """
-                INSERT INTO shop_order_items (
+                INSERT INTO shop_orders (
                     order_id,
-                    line_index,
-                    order_line_item_id,
-                    sku,
-                    title,
-                    quantity,
-                    fulfilled_quantity
+                    order_name,
+                    created_at,
+                    shipping_name,
+                    shipping_address1,
+                    shipping_address2,
+                    shipping_zip,
+                    shipping_city,
+                    shipping_country,
+                    shipping_email,
+                    shipping_phone,
+                    fulfillment_status,
+                    payment_status,
+                    source,
+                    updated_at
                 )
-                VALUES (%s,%s,%s,%s,%s,%s,%s)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'shopify',NOW())
                 """,
                 (
                     order["id"],
-                    index,
-                    line_item.get("id"),
-                    _sku_for_shop_line(cur, line_item.get("sku"), (line_item.get('variant') or {}).get('id')),
-                    line_item["name"],
-                    line_item["quantity"],
-                    max(0, int(line_item.get("quantity") or 0) - int(line_item.get("unfulfilledQuantity") or 0)),
+                    order["name"],
+                    order["createdAt"],
+                    shipping.get("name"),
+                    shipping.get("address1"),
+                    shipping.get("address2"),
+                    shipping.get("zip"),
+                    shipping.get("city"),
+                    shipping.get("country"),
+                    order.get("email"),
+                    shipping.get("phone"),
+                    order.get("displayFulfillmentStatus"),
+                    order.get("displayFinancialStatus"),
                 ),
             )
-        fulfillment_orders_payload, fulfillment_order_items_payload = _build_fulfillment_order_records(
-            order, lambda sku, variant_id: _sku_for_shop_line(cur, sku, variant_id))
-        for fulfillment_order in fulfillment_orders_payload:
-            location_id = fulfillment_order.get("assigned_location_id")
-            if location_id:
+
+            for index, line_item in enumerate(order["lineItems"]["nodes"], start=1):
                 cur.execute(
                     """
-                    INSERT INTO shop_locations(location_id, name, fulfills_online_orders, is_active, updated_at)
-                    VALUES (%s,%s,%s,%s,NOW())
-                    ON CONFLICT (location_id)
-                    DO UPDATE SET
-                        name = EXCLUDED.name,
-                        fulfills_online_orders = EXCLUDED.fulfills_online_orders,
-                        is_active = EXCLUDED.is_active,
-                        updated_at = NOW()
+                    INSERT INTO shop_order_items (
+                        order_id,
+                        line_index,
+                        order_line_item_id,
+                        sku,
+                        title,
+                        quantity,
+                        fulfilled_quantity
+                    )
+                    VALUES (%s,%s,%s,%s,%s,%s,%s)
                     """,
                     (
-                        location_id,
-                        fulfillment_order.get("assigned_location_name") or location_id,
-                        bool(fulfillment_order.get("fulfills_online_orders")),
-                        True if fulfillment_order.get("is_active") is None else bool(fulfillment_order.get("is_active")),
+                        order["id"],
+                        index,
+                        line_item.get("id"),
+                        _sku_for_shop_line(cur, line_item.get("sku"), (line_item.get('variant') or {}).get('id')),
+                        line_item["name"],
+                        line_item["quantity"],
+                        max(0, int(line_item.get("quantity") or 0) - int(line_item.get("unfulfilledQuantity") or 0)),
                     ),
                 )
-            cur.execute(
-                """
-                INSERT INTO shop_fulfillment_orders (
-                    fulfillment_order_id,
-                    order_id,
-                    assigned_location_id,
-                    assigned_location_name,
-                    status,
-                    request_status,
-                    updated_at
+            fulfillment_orders_payload, fulfillment_order_items_payload = _build_fulfillment_order_records(
+                order, lambda sku, variant_id: _sku_for_shop_line(cur, sku, variant_id))
+            for fulfillment_order in fulfillment_orders_payload:
+                location_id = fulfillment_order.get("assigned_location_id")
+                if location_id:
+                    cur.execute(
+                        """
+                        INSERT INTO shop_locations(location_id, name, fulfills_online_orders, is_active, updated_at)
+                        VALUES (%s,%s,%s,%s,NOW())
+                        ON CONFLICT (location_id)
+                        DO UPDATE SET
+                            name = EXCLUDED.name,
+                            fulfills_online_orders = EXCLUDED.fulfills_online_orders,
+                            is_active = EXCLUDED.is_active,
+                            updated_at = NOW()
+                        """,
+                        (
+                            location_id,
+                            fulfillment_order.get("assigned_location_name") or location_id,
+                            bool(fulfillment_order.get("fulfills_online_orders")),
+                            True if fulfillment_order.get("is_active") is None else bool(fulfillment_order.get("is_active")),
+                        ),
+                    )
+                cur.execute(
+                    """
+                    INSERT INTO shop_fulfillment_orders (
+                        fulfillment_order_id,
+                        order_id,
+                        assigned_location_id,
+                        assigned_location_name,
+                        status,
+                        request_status,
+                        updated_at
+                    )
+                    VALUES (%s,%s,%s,%s,%s,%s,NOW())
+                    """,
+                    (
+                        fulfillment_order["fulfillment_order_id"],
+                        fulfillment_order["order_id"],
+                        fulfillment_order.get("assigned_location_id"),
+                        fulfillment_order.get("assigned_location_name"),
+                        fulfillment_order.get("status"),
+                        fulfillment_order.get("request_status"),
+                    ),
                 )
-                VALUES (%s,%s,%s,%s,%s,%s,NOW())
-                """,
-                (
-                    fulfillment_order["fulfillment_order_id"],
-                    fulfillment_order["order_id"],
-                    fulfillment_order.get("assigned_location_id"),
-                    fulfillment_order.get("assigned_location_name"),
-                    fulfillment_order.get("status"),
-                    fulfillment_order.get("request_status"),
-                ),
-            )
-        for line in fulfillment_order_items_payload:
-            cur.execute(
-                """
-                INSERT INTO shop_fulfillment_order_items (
-                    fulfillment_order_line_item_id,
-                    fulfillment_order_id,
-                    order_id,
-                    order_line_item_id,
-                    sku,
-                    title,
-                    quantity,
-                    remaining_quantity,
-                    assigned_location_id,
-                    assigned_location_name,
-                    updated_at
+            for line in fulfillment_order_items_payload:
+                cur.execute(
+                    """
+                    INSERT INTO shop_fulfillment_order_items (
+                        fulfillment_order_line_item_id,
+                        fulfillment_order_id,
+                        order_id,
+                        order_line_item_id,
+                        sku,
+                        title,
+                        quantity,
+                        remaining_quantity,
+                        assigned_location_id,
+                        assigned_location_name,
+                        updated_at
+                    )
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW())
+                    """,
+                    (
+                        line["fulfillment_order_line_item_id"],
+                        line["fulfillment_order_id"],
+                        line["order_id"],
+                        line.get("order_line_item_id"),
+                        line.get("sku"),
+                        line.get("title"),
+                        line.get("quantity"),
+                        line.get("remaining_quantity"),
+                        line.get("assigned_location_id"),
+                        line.get("assigned_location_name"),
+                    ),
                 )
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW())
-                """,
-                (
-                    line["fulfillment_order_line_item_id"],
-                    line["fulfillment_order_id"],
-                    line["order_id"],
-                    line.get("order_line_item_id"),
-                    line.get("sku"),
-                    line.get("title"),
-                    line.get("quantity"),
-                    line.get("remaining_quantity"),
-                    line.get("assigned_location_id"),
-                    line.get("assigned_location_name"),
-                ),
-            )
-        sync_order_shipments(cur, order)
+            sync_order_shipments(cur, order)
 
-    con.commit()
-    con.close()
-    log_info(
-        "Bestellungen synchronisiert: count=%s latest=%s created_at=%s",
-        stats["count"],
-        stats["latest_name"],
-        stats["latest_created_at"],
-    )
-    return len(orders)
+        con.commit()
+        log_info(
+            "Bestellungen synchronisiert: count=%s latest=%s created_at=%s",
+            stats["count"],
+            stats["latest_name"],
+            stats["latest_created_at"],
+        )
+        return len(orders)
 
 
 def _normalize_carrier_name(value):
@@ -2955,13 +2944,12 @@ def process_fulfillment_jobs(limit=20):
 
 
 def verify_shop_database():
-    con = db()
-    cur = con.cursor()
-    try:
-        assert_shop_system(cur, "shopify")
-    finally:
-        cur.close()
-        con.close()
+    with closing(db()) as con:
+        cur = con.cursor()
+        try:
+            assert_shop_system(cur, "shopify")
+        finally:
+            cur.close()
 
 
 @contextmanager

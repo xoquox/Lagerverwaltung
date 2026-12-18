@@ -51,6 +51,111 @@ class ShopifySyncLoggingTests(unittest.TestCase):
         cls.shopify_sync = load_shopify_sync_module()
         cls.shopify_sync.SHOPIFY_LOCATION_ID = "67402989753"
 
+    def test_inventory_api_failure_closes_connection_even_with_retained_traceback(self):
+        connection = mock.Mock()
+        failure = ConnectionResetError(104, "Connection reset by peer")
+        with (
+            mock.patch.object(self.shopify_sync, "db", return_value=connection),
+            mock.patch.object(
+                self.shopify_sync,
+                "get_shop_locations",
+                return_value=[
+                    dict(location_id="gid://shopify/Location/123", name="Fixture")
+                ],
+            ),
+            mock.patch.object(
+                self.shopify_sync, "get_location_inventory_levels", side_effect=failure
+            ),
+        ):
+            try:
+                self.shopify_sync.sync_inventory_levels()
+            except ConnectionResetError:
+                retained = sys.exc_info()
+            else:
+                self.fail("Inventory request should fail")
+        self.assertIs(retained[1], failure)
+        self.assertIsNotNone(retained[2])
+        self.assertIn(
+            "INSERT INTO shop_locations",
+            connection.cursor.return_value.execute.call_args.args[0],
+        )
+        connection.commit.assert_not_called()
+        connection.close.assert_called_once()
+
+    def test_database_failures_close_connections_in_sync_operations(self):
+        operations = (
+            "update_service_runtime_state",
+            "init_db",
+            "push_product_changes",
+            "push_inventory_changes",
+            "sync_inventory_levels",
+            "sync_customers",
+            "sync_orders",
+            "database_schema_issues",
+            "verify_shop_database",
+        )
+        for operation in operations:
+            for stage in ("cursor", "execute"):
+                with self.subTest(operation=operation, stage=stage):
+                    connection = mock.Mock()
+                    if stage == "cursor":
+                        connection.cursor.side_effect = RuntimeError("Database failure")
+                    else:
+                        connection.cursor.return_value.execute.side_effect = RuntimeError(
+                            "Database failure"
+                        )
+                    with (
+                        mock.patch.object(self.shopify_sync, "db", return_value=connection),
+                        mock.patch.object(
+                            self.shopify_sync,
+                            "get_shop_locations",
+                            return_value=[dict(location_id="123")],
+                        ),
+                        mock.patch.object(
+                            self.shopify_sync, "get_all_customers", return_value=[]
+                        ),
+                        mock.patch.object(
+                            self.shopify_sync, "get_all_orders", return_value=[]
+                        ),
+                        mock.patch.object(
+                            self.shopify_sync,
+                            "apply_app_schema",
+                            side_effect=lambda cur: cur.execute("schema"),
+                        ),
+                        mock.patch.object(
+                            self.shopify_sync,
+                            "collect_schema_issues",
+                            side_effect=lambda cur: cur.execute("schema"),
+                        ),
+                        mock.patch.object(
+                            self.shopify_sync,
+                            "assert_shop_system",
+                            side_effect=lambda cur, provider: cur.execute("provider"),
+                        ),
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, "Database failure"):
+                            getattr(self.shopify_sync, operation)()
+                    connection.close.assert_called_once()
+                    connection.commit.assert_not_called()
+
+    def test_fulfillment_database_failures_close_connections(self):
+        operations = (
+            ("claim_fulfillment_jobs", ()),
+            ("mark_fulfillment_job_done", (1, None, "fulfillment", "OK")),
+            ("mark_fulfillment_job_failed", (1, None, "Failure")),
+        )
+        for operation, args in operations:
+            with self.subTest(operation=operation):
+                connection = mock.Mock()
+                connection.cursor.return_value.execute.side_effect = RuntimeError(
+                    "Database failure"
+                )
+                with mock.patch.object(self.shopify_sync, "db", return_value=connection):
+                    with self.assertRaisesRegex(RuntimeError, "Database failure"):
+                        getattr(self.shopify_sync, operation)(*args)
+                connection.close.assert_called_once()
+                connection.commit.assert_not_called()
+
     def test_wrong_database_stops_sync_before_any_shop_api_request(self):
         connection = mock.Mock()
         connection.cursor.return_value.fetchone.return_value = ("woocommerce",)

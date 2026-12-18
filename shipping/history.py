@@ -1,6 +1,7 @@
 """Gemeinsame SQL-Helfer fuer Versandlabel-History und Shop-Fulfillment-Jobs."""
 
 import datetime
+from contextlib import closing
 import json
 
 
@@ -414,45 +415,44 @@ def find_or_create_shop_fulfillment_job(
 
 
 def claim_shop_fulfillment_jobs(db_factory, *, cursor_factory=None, limit=20, source=None):
-    con = db_factory()
-    cur = con.cursor(cursor_factory=cursor_factory) if cursor_factory is not None else con.cursor()
-    cur.execute(
-        f"""
-        WITH claimed AS (
-            SELECT id
-            FROM {SHOP_FULFILLMENT_JOB_TABLE}
-            WHERE status = 'pending'
-              AND (%s::text IS NULL OR EXISTS (
-                  SELECT 1 FROM shop_orders o WHERE o.order_id=shop_fulfillment_jobs.order_id
-                  AND o.source=%s AND NOT o.is_test))
-            ORDER BY created_at
-            FOR UPDATE SKIP LOCKED
-            LIMIT %s
+    with closing(db_factory()) as con:
+        cur = con.cursor(cursor_factory=cursor_factory) if cursor_factory is not None else con.cursor()
+        cur.execute(
+            f"""
+            WITH claimed AS (
+                SELECT id
+                FROM {SHOP_FULFILLMENT_JOB_TABLE}
+                WHERE status = 'pending'
+                  AND (%s::text IS NULL OR EXISTS (
+                      SELECT 1 FROM shop_orders o WHERE o.order_id=shop_fulfillment_jobs.order_id
+                      AND o.source=%s AND NOT o.is_test))
+                ORDER BY created_at
+                FOR UPDATE SKIP LOCKED
+                LIMIT %s
+            )
+            UPDATE {SHOP_FULFILLMENT_JOB_TABLE} j
+            SET status = 'processing',
+                attempts = COALESCE(j.attempts, 0) + 1,
+                updated_at = NOW()
+            FROM claimed
+            WHERE j.id = claimed.id
+            RETURNING
+                j.id,
+                j.label_id,
+                j.order_id,
+                j.tracking_number,
+                j.tracking_url,
+                j.carrier,
+                j.line_items_json,
+                j.notify_customer,
+                j.attempts
+            """,
+            (source, source, limit),
         )
-        UPDATE {SHOP_FULFILLMENT_JOB_TABLE} j
-        SET status = 'processing',
-            attempts = COALESCE(j.attempts, 0) + 1,
-            updated_at = NOW()
-        FROM claimed
-        WHERE j.id = claimed.id
-        RETURNING
-            j.id,
-            j.label_id,
-            j.order_id,
-            j.tracking_number,
-            j.tracking_url,
-            j.carrier,
-            j.line_items_json,
-            j.notify_customer,
-            j.attempts
-        """,
-        (source, source, limit),
-    )
-    rows = cur.fetchall()
-    con.commit()
-    cur.close()
-    con.close()
-    return rows
+        rows = cur.fetchall()
+        con.commit()
+        cur.close()
+        return rows
 
 
 def upsert_shop_shipment(
@@ -541,81 +541,79 @@ def _update_label_status_from_job(cur, label_id, status, message=None):
 
 
 def mark_shop_fulfillment_job_done(db_factory, job_id, label_id, fulfillment_id, status):
-    con = db_factory()
-    cur = con.cursor()
-    cur.execute(f"SELECT order_id, line_items_json FROM {SHOP_FULFILLMENT_JOB_TABLE} WHERE id = %s", (job_id,))
-    job_row = cur.fetchone()
-    cur.execute(
-        f"""
-        UPDATE {SHOP_FULFILLMENT_JOB_TABLE}
-        SET status = 'done',
-            shop_fulfillment_id = %s,
-            result_message = %s,
-            processed_at = NOW(),
-            updated_at = NOW()
-        WHERE id = %s
-        """,
-        (fulfillment_id, status, job_id),
-    )
-    if label_id:
+    with closing(db_factory()) as con:
+        cur = con.cursor()
+        cur.execute(f"SELECT order_id, line_items_json FROM {SHOP_FULFILLMENT_JOB_TABLE} WHERE id = %s", (job_id,))
+        job_row = cur.fetchone()
         cur.execute(
             f"""
-            UPDATE {SHIPPING_LABEL_TABLE}
-            SET shop_fulfillment_id = COALESCE(%s, shop_fulfillment_id),
-                shop_synced_at = NOW(),
+            UPDATE {SHOP_FULFILLMENT_JOB_TABLE}
+            SET status = 'done',
+                shop_fulfillment_id = %s,
+                result_message = %s,
+                processed_at = NOW(),
                 updated_at = NOW()
             WHERE id = %s
             """,
-            (fulfillment_id, label_id),
+            (fulfillment_id, status, job_id),
         )
-    if job_row and job_row[1]:
-        order_id = job_row[0]
-        try:
-            payload = json.loads(job_row[1])
-        except json.JSONDecodeError:
-            payload = []
-        for item in payload:
-            if not isinstance(item, dict):
-                continue
-            line_item_id = (item.get("order_line_item_id") or "").strip()
-            if not line_item_id:
-                continue
-            try:
-                qty = int(item.get("quantity") or 0)
-            except (TypeError, ValueError):
-                continue
-            if qty <= 0:
-                continue
+        if label_id:
             cur.execute(
-                """
-                UPDATE shop_order_items
-                SET fulfilled_quantity = LEAST(quantity, COALESCE(fulfilled_quantity, 0) + %s)
-                WHERE order_id = %s
-                  AND order_line_item_id = %s
+                f"""
+                UPDATE {SHIPPING_LABEL_TABLE}
+                SET shop_fulfillment_id = COALESCE(%s, shop_fulfillment_id),
+                    shop_synced_at = NOW(),
+                    updated_at = NOW()
+                WHERE id = %s
                 """,
-                (qty, order_id, line_item_id),
+                (fulfillment_id, label_id),
             )
-    _update_label_status_from_job(cur, label_id, "SHOP_FULFILLED", None)
-    con.commit()
-    cur.close()
-    con.close()
+        if job_row and job_row[1]:
+            order_id = job_row[0]
+            try:
+                payload = json.loads(job_row[1])
+            except json.JSONDecodeError:
+                payload = []
+            for item in payload:
+                if not isinstance(item, dict):
+                    continue
+                line_item_id = (item.get("order_line_item_id") or "").strip()
+                if not line_item_id:
+                    continue
+                try:
+                    qty = int(item.get("quantity") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if qty <= 0:
+                    continue
+                cur.execute(
+                    """
+                    UPDATE shop_order_items
+                    SET fulfilled_quantity = LEAST(quantity, COALESCE(fulfilled_quantity, 0) + %s)
+                    WHERE order_id = %s
+                      AND order_line_item_id = %s
+                    """,
+                    (qty, order_id, line_item_id),
+                )
+        _update_label_status_from_job(cur, label_id, "SHOP_FULFILLED", None)
+        con.commit()
+        cur.close()
 
 
 def mark_shop_fulfillment_job_failed(db_factory, job_id, label_id, message):
-    con = db_factory()
-    cur = con.cursor()
-    cur.execute(
-        f"""
-        UPDATE {SHOP_FULFILLMENT_JOB_TABLE}
-        SET status = 'failed',
-            result_message = %s,
-            processed_at = NOW(),
-            updated_at = NOW()
-        WHERE id = %s
-        """,
-        (message[:1000], job_id),
-    )
-    _update_label_status_from_job(cur, label_id, "SHOP_FAILED", message[:160])
-    con.commit()
-    cur.close()
-    con.close()
+    with closing(db_factory()) as con:
+        cur = con.cursor()
+        cur.execute(
+            f"""
+            UPDATE {SHOP_FULFILLMENT_JOB_TABLE}
+            SET status = 'failed',
+                result_message = %s,
+                processed_at = NOW(),
+                updated_at = NOW()
+            WHERE id = %s
+            """,
+            (message[:1000], job_id),
+        )
+        _update_label_status_from_job(cur, label_id, "SHOP_FAILED", message[:160])
+        con.commit()
+        cur.close()
